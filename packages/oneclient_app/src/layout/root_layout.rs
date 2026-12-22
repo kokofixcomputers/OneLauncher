@@ -3,18 +3,18 @@ use freya::router::*;
 
 use crate::components::{
     AccountSwitcher, BlockedDownloadsPopup, BundleChoicesPopup, ClusterUpdatePopup, ControlCenter,
-    FlaggedInstallPopup, GenericPromptOverlay, JavaPromptOverlay, MicrosoftJavaPromptOverlay,
+    FlaggedInstallPopup, GenericPromptOverlay, IncompatibleInstallPopup, InviteJoinPopup, JavaPromptOverlay,
+    MicrosoftJavaPromptOverlay,
     ModpackConfirmPopup, NotificationCenter, OptionalModsPopup, PackageUpdatePopup,
-    ReleaseMigrationPopup, SplashCurtain, StatusBar, Toasts, TooltipHost, UpdatePromptOverlay,
-    use_provide_tooltips,
+    ReleaseMigrationPopup, SplashCurtain, StatusBar, Toasts, TooltipHost, UnpublishedImportPopup,
+    UpdatePromptOverlay, use_provide_tooltips,
 };
-#[cfg(not(target_os = "macos"))]
-use crate::hooks::use_start_maximized;
-use crate::hooks::{SplashState, use_provide_overlay_claims, use_provide_splash};
-use crate::layout::{HomeArtPrefetch, PendingLaunchDriver, use_ipc_commands};
+use crate::hooks::{
+    SplashState, use_provide_overlay_claims, use_provide_search_targets, use_provide_splash,
+};
+use crate::layout::{HomeArtPrefetch, PendingLaunchDriver, use_ipc_commands, use_provide_back_trail};
 use crate::motion::AnimationClockDriver;
 use crate::routes::Route;
-use crate::theme;
 use crate::theme::colors;
 
 #[derive(PartialEq)]
@@ -26,15 +26,16 @@ impl Component for RootLayout {
         let home_ready = use_state(|| false);
         use_provide_splash(SplashState { active, home_ready });
         use_provide_overlay_claims();
+        use_provide_search_targets();
         use_provide_tooltips();
         use_ipc_commands();
+        use_provide_back_trail();
 
         rect()
             .width(Size::fill())
             .height(Size::fill())
             .background(colors::page())
             .color(colors::fg_primary())
-            .font_family(theme::DEFAULT_FONT)
             .overflow(Overflow::Clip)
             .child(
                 rect()
@@ -42,6 +43,7 @@ impl Component for RootLayout {
                     .height(Size::fill())
                     .child(Outlet::<Route>::new()),
             )
+            .child(crate::view::chat::SocialOverlay)
             .child(NotificationCenter)
             .child(AccountSwitcher)
             .child(ControlCenter)
@@ -56,9 +58,12 @@ impl Component for RootLayout {
             .child(BundleChoicesPopup)
             .child(BlockedDownloadsPopup)
             .child(ModpackConfirmPopup)
+            .child(UnpublishedImportPopup)
             .child(PackageUpdatePopup)
             .child(FlaggedInstallPopup)
+            .child(IncompatibleInstallPopup)
             .child(ReleaseMigrationPopup)
+            .child(InviteJoinPopup)
             .child(StatusBar)
             .child(TooltipHost)
             .child(SplashCurtain)

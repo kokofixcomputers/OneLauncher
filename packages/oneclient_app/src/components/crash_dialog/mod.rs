@@ -1,17 +1,21 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use freya::prelude::*;
 use freya::router::*;
 
+use oneclient_cluster::logs::cluster_output_log;
 use oneclient_common::constants::DISCORD_URL;
 use oneclient_events::{CrashFix, CrashRemedy, GameCrash};
 
 use crate::Route;
+use crate::components::upload_mclogs::UploadToMclogs;
 use crate::components::{Button, Icon, IconType, OVERLAY_BASE_LEVEL, OverlayPopup, ScrollArea};
-use crate::hooks::{use_dispatch, use_link_confirm};
+use crate::hooks::{use_cluster, use_dispatch, use_link_confirm, use_log_action, use_upload_log};
+use crate::view::app::cluster::logs::{Confirm, confirm_overlay};
 use crate::i18n::{t, tf};
 use crate::theme;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::utils::format_durations;
 
 mod markup;
@@ -19,9 +23,6 @@ mod mods;
 
 use markup::{SegmentStyle, display_line, host_of, links_in, resolve_placeholders, segments};
 use mods::{mods_card, mods_height};
-
-const DISCORD_BG: Color = Color::from_argb(46, 43, 75, 255);
-const DISCORD_BORDER: Color = Color::from_argb(120, 43, 75, 255);
 
 const MAX_LINK_CHIPS: usize = 3;
 
@@ -32,7 +33,7 @@ const FIX_LINE_H: f32 = 20.;
 const V_SCROLLBAR_W: f32 = 16.;
 const H_SCROLLBAR_H: f32 = 14.;
 
-const DIALOG_W: f32 = 560.;
+const DIALOG_W: f32 = 720.;
 const DIALOG_PADDING: f32 = 24.;
 const DIALOG_SPACING: f32 = 16.;
 const BODY_SPACING: f32 = 16.;
@@ -48,7 +49,7 @@ const KIND_LABEL_H: f32 = 14.;
 const SUGGESTIONS_LABEL_H: f32 = 14.;
 const LINK_ROW_H: f32 = 26.;
 const CAUSE_LINE_H: f32 = 18.;
-const CAUSE_CHARS_PER_LINE: f32 = 66.;
+const CAUSE_CHARS_PER_LINE: f32 = 87.;
 const EXCERPT_LINE_H: f32 = 17.;
 const SUSPECT_HINT_H: f32 = 16.;
 const SUSPECT_MAX_LINES: f32 = 2.;
@@ -64,6 +65,12 @@ impl Component for CrashDialog {
         let cluster_id = crash.cluster_id;
         let dispatch = use_dispatch();
         let confirm = use_link_confirm();
+        let upload = use_upload_log();
+        let action = use_log_action();
+        let upload_confirm = use_state(|| None::<Confirm>);
+
+        let log_path =
+            use_cluster(cluster_id).and_then(|cluster| cluster_output_log(&cluster).ok());
 
         let close = dispatch.clone();
         let outside_close = dispatch.clone();
@@ -86,7 +93,7 @@ impl Component for CrashDialog {
                             .content(Content::Flex)
                             .overflow(Overflow::Clip)
                             .background(colors::page_elevated())
-                            .corner_radius(CornerRadius::new_all(16.))
+                            .corner_radius(rounded(16.))
                             .padding(Gaps::new_all(DIALOG_PADDING))
                             .spacing(DIALOG_SPACING)
                             .border(crate::ui::border_all_color(1., colors::component_border()))
@@ -95,8 +102,15 @@ impl Component for CrashDialog {
                             .child(subtitle(&crash))
                             .child(body(&crash, confirm))
                             .child(discord_card(confirm))
-                            .child(actions(&crash, dispatch)),
+                            .child(actions(&crash, dispatch, log_path.clone(), upload_confirm)),
                     ),
+            )
+            .maybe_child(
+                (*upload_confirm.read())
+                    .zip(log_path)
+                    .map(|(kind, path)| {
+                        confirm_overlay(kind, upload_confirm, action, upload, path).into_element()
+                    }),
             )
     }
 }
@@ -114,7 +128,7 @@ fn header(crash: &GameCrash) -> impl IntoElement {
         .child(
             label()
                 .text(crash.title.clone())
-                .font_size(18.)
+                .font_size(text_size(18.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .width(Size::fill())
                 .max_lines(2)
@@ -136,7 +150,7 @@ fn subtitle(crash: &GameCrash) -> impl IntoElement {
 
     label()
         .text(parts.join("  ·  "))
-        .font_size(12.)
+        .font_size(text_size(12.))
         .width(Size::fill())
         .max_lines(2)
         .color(colors::fg_secondary())
@@ -280,7 +294,7 @@ fn card() -> Rect {
         .vertical()
         .width(Size::fill())
         .padding(Gaps::new_all(CARD_PADDING))
-        .corner_radius(CornerRadius::new_all(8.))
+        .corner_radius(rounded(8.))
         .background(colors::component_bg())
         .border(crate::ui::border_all_color(1., colors::component_border()))
 }
@@ -307,7 +321,7 @@ fn cause_card(cause: &str) -> Element {
         .child(
             label()
                 .text(cause.to_string())
-                .font_size(13.)
+                .font_size(text_size(13.))
                 .width(Size::fill())
                 .color(colors::fg_primary()),
         )
@@ -320,14 +334,14 @@ fn suspects_card(crash: &GameCrash) -> Element {
         .child(
             label()
                 .text(t("oneclient.components.crash_dialog.suspects.title"))
-                .font_size(10.)
+                .font_size(text_size(10.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .color(colors::danger()),
         )
         .child(
             label()
                 .text(crash.suspects.join(", "))
-                .font_size(13.)
+                .font_size(text_size(13.))
                 .width(Size::fill())
                 .max_lines(SUSPECT_MAX_LINES as usize)
                 .color(colors::fg_primary()),
@@ -335,7 +349,7 @@ fn suspects_card(crash: &GameCrash) -> Element {
         .child(
             label()
                 .text(t("oneclient.components.crash_dialog.suspects.hint"))
-                .font_size(11.)
+                .font_size(text_size(11.))
                 .width(Size::fill())
                 .max_lines(1)
                 .color(colors::fg_secondary()),
@@ -364,7 +378,7 @@ fn fixes_section(crash: &GameCrash, confirm: State<Option<String>>) -> Element {
                     "oneclient.components.crash_dialog.suggestions",
                     &[&cards.len()],
                 ))
-                .font_size(11.)
+                .font_size(text_size(11.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .color(colors::fg_secondary()),
         )
@@ -378,8 +392,8 @@ fn fix_card(fix: &CrashFix, game_dir: Option<&str>, confirm: State<Option<String
 
     let mut fix = card().spacing(CARD_SPACING).child(
         label()
-            .text(fix.kind.to_uppercase())
-            .font_size(10.)
+            .text(fix.kind.clone())
+            .font_size(text_size(10.))
             .font_weight(FontWeight::SEMI_BOLD)
             .color(colors::brand()),
     );
@@ -424,15 +438,15 @@ fn fix_line(line: &str, content_w: f32) -> Element {
         .width(Size::px(content_w))
         .height(Size::px(FIX_LINE_H))
         .max_lines(1)
-        .font_size(13.);
+        .font_size(text_size(13.));
 
     for segment in segments(line) {
         let span = Span::new(segment.text);
         text = text.span(match segment.style {
             SegmentStyle::Plain => span.color(colors::fg_primary()),
             SegmentStyle::Code => span
-                .font_family(theme::MONO_FONT)
-                .font_size(12.)
+                .font_family(theme::mono_font())
+                .font_size(text_size(12.))
                 .color(colors::code_info()),
             SegmentStyle::Link => span
                 .color(colors::code_info())
@@ -462,9 +476,9 @@ fn discord_card(mut confirm: State<Option<String>>) -> impl IntoElement {
         .spacing(12.)
         .content(Content::Flex)
         .padding(Gaps::new_all(14.))
-        .corner_radius(CornerRadius::new_all(10.))
-        .background(DISCORD_BG)
-        .border(crate::ui::border_all_color(1., DISCORD_BORDER))
+        .corner_radius(rounded(10.))
+        .background(colors::brand().with_a(46))
+        .border(crate::ui::border_all_color(1., colors::brand().with_a(120)))
         .child(
             Icon::new(IconType::MessageTextSquare01)
                 .size(22.)
@@ -478,7 +492,7 @@ fn discord_card(mut confirm: State<Option<String>>) -> impl IntoElement {
                 .child(
                     label()
                         .text(t("oneclient.components.crash_dialog.discord.title"))
-                        .font_size(14.)
+                        .font_size(text_size(14.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .max_lines(1)
                         .width(Size::fill())
@@ -487,7 +501,7 @@ fn discord_card(mut confirm: State<Option<String>>) -> impl IntoElement {
                 .child(
                     label()
                         .text(t("oneclient.components.crash_dialog.discord.body"))
-                        .font_size(12.)
+                        .font_size(text_size(12.))
                         .max_lines(1)
                         .width(Size::fill())
                         .color(colors::fg_secondary()),
@@ -516,8 +530,8 @@ fn excerpt_box(crash: &GameCrash) -> Element {
         .map(|line| {
             label()
                 .text(line)
-                .font_family(theme::MONO_FONT)
-                .font_size(12.)
+                .font_family(theme::mono_font())
+                .font_size(text_size(12.))
                 .width(Size::px(content_w))
                 .max_lines(1)
                 .color(colors::fg_primary())
@@ -527,7 +541,7 @@ fn excerpt_box(crash: &GameCrash) -> Element {
 
     clip_box(height)
         .background(colors::page())
-        .corner_radius(CornerRadius::new_all(8.))
+        .corner_radius(rounded(8.))
         .padding(Gaps::new_all(CARD_PADDING))
         .child(
             ScrollArea::new()
@@ -540,7 +554,12 @@ fn excerpt_box(crash: &GameCrash) -> Element {
         .into_element()
 }
 
-fn actions(crash: &GameCrash, dispatch: crate::Actions) -> impl IntoElement {
+fn actions(
+    crash: &GameCrash,
+    dispatch: crate::Actions,
+    log_path: Option<PathBuf>,
+    upload_confirm: State<Option<Confirm>>,
+) -> impl IntoElement {
     let cluster_id = crash.cluster_id;
     let close = dispatch.clone();
 
@@ -550,6 +569,7 @@ fn actions(crash: &GameCrash, dispatch: crate::Actions) -> impl IntoElement {
         .main_align(Alignment::End)
         .cross_align(Alignment::Center)
         .spacing(10.)
+        .child(UploadToMclogs::new(log_path, upload_confirm))
         .child(logs_button(cluster_id, dispatch.clone()));
 
     if let Some(remedy) = crash.remedy {

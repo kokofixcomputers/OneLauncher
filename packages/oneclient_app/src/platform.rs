@@ -1,37 +1,118 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use freya::prelude::{Platform, WinitPlatformExt, spawn_forever};
+use freya::prelude::{
+    Code, GpuPreference, Key, Modifiers, Platform, RendererContext, RendererPreference,
+    WindowConfig, WinitPlatformExt, spawn_global,
+};
 use freya::radio::RadioStation;
+use freya::winit::window::WindowId;
+use freya_core::integration::{KeyboardEventName, PlatformEvent};
+use freya_winit::plugins::PluginHandle;
 use oneclient_core::settings::LaunchBehaviour;
 
 use crate::state::{AppChannel, AppState};
 
-const ALLOWED_URL_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
+thread_local! {
+    /// `None` while the main window is closed to the background
+    static MAIN_WINDOW: Cell<Option<WindowId>> = const { Cell::new(None) };
+    static REOPENING: Cell<bool> = const { Cell::new(false) };
+    static MAIN_WINDOW_CONFIG: RefCell<Option<Box<dyn Fn() -> WindowConfig>>> =
+        const { RefCell::new(None) };
+}
+
+#[must_use]
+pub fn renderer() -> RendererPreference {
+    if cfg!(all(target_os = "windows", target_arch = "aarch64"))
+        && std::env::var_os("FREYA_RENDERER").is_none()
+    {
+        RendererPreference::Vulkan {
+            gpu_preference: GpuPreference::Auto,
+        }
+    } else {
+        RendererPreference::Auto
+    }
+}
+
+/// Builds the main window again after it was closed to the background
+pub fn set_main_window_config(config: impl Fn() -> WindowConfig + 'static) {
+    MAIN_WINDOW_CONFIG.set(Some(Box::new(config)));
+}
+
+/// Called from the main window's root so window ops target it from anywhere, including global tasks
+pub fn register_main_window(id: WindowId) {
+    MAIN_WINDOW.set(Some(id));
+}
+
+#[must_use]
+pub fn main_window() -> Option<WindowId> {
+    MAIN_WINDOW.get()
+}
+
+#[must_use]
+pub fn type_line_break() -> bool {
+    if MAIN_WINDOW_CONFIG.with_borrow(Option::is_none) {
+        return false;
+    }
+
+    let window = Platform::window_id();
+    drop(
+        Platform::get().post_callback(move |ctx: &mut RendererContext| {
+            PluginHandle::new(ctx.proxy).send_platform_event(
+                PlatformEvent::Keyboard {
+                    name: KeyboardEventName::KeyDown,
+                    key: Key::Character("\n".into()),
+                    code: Code::Unidentified,
+                    modifiers: Modifiers::empty(),
+                },
+                window,
+            );
+        }),
+    );
+    true
+}
 
 pub fn focus_window() {
-    Platform::get().with_window(Platform::window_id(), |win| {
-        #[cfg(target_os = "macos")]
-        macos::set_menu_bar_only(false);
+    let Some(id) = MAIN_WINDOW.get() else {
+        reopen_main_window();
+        return;
+    };
 
+    Platform::get().with_window(id, |win| {
         win.set_visible(true);
         win.set_minimized(false);
         win.focus_window();
     });
 }
 
-pub fn hide_window() {
-    Platform::get().with_window(Platform::window_id(), |win| {
-        #[cfg(target_os = "macos")]
-        if !tray::is_active() {
-            win.set_minimized(true);
-            return;
-        }
+fn reopen_main_window() {
+    if REOPENING.replace(true) {
+        return;
+    }
+    let Some(config) = MAIN_WINDOW_CONFIG.with_borrow(|build| build.as_ref().map(|build| build()))
+    else {
+        REOPENING.set(false);
+        return;
+    };
 
-        win.set_visible(false);
-
-        #[cfg(target_os = "macos")]
-        macos::set_menu_bar_only(true);
+    let platform = Platform::get();
+    spawn_global(async move {
+        let id = platform.launch_window(config).await;
+        MAIN_WINDOW.set(Some(id));
+        REOPENING.set(false);
+        platform.focus_window(id);
     });
+}
+
+/// Closes the main window, the process (game tracking, tray, IPC) keeps running.
+/// Only real way to get it off screen on Wayland, which can't hide windows. On macOS
+/// the app stays in the Dock like any closed Mac window and clicking it reopens
+pub fn hide_window() {
+    let Some(id) = MAIN_WINDOW.get() else { return };
+
+    crate::view::chat::close_chat_window();
+    MAIN_WINDOW.set(None);
+    Platform::get().close_window(id);
 }
 
 pub fn close() {
@@ -42,11 +123,17 @@ pub fn close() {
 
 pub fn quit() {
     let platform = Platform::get();
-    spawn_forever(async move {
+    spawn_global(async move {
+        oneclient_cli::ipc::release().await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            oneclient_cli::ipc::settle(),
+        )
+        .await;
         if let Ok(state) = crate::launcher::state() {
             oneclient_core::shutdown(&state).await;
         }
-        drop(platform.post_callback(|_, ctx| ctx.exit()));
+        drop(platform.post_callback(|ctx| ctx.exit()));
     });
 }
 
@@ -85,133 +172,122 @@ pub fn follow_game(
 }
 
 pub fn open_url(url: &str) {
-    if !has_allowed_scheme(url) {
-        tracing::warn!("refused to open url with a disallowed scheme: {url}");
-        return;
-    }
-
-    open_target(url);
+    let url = url.to_owned();
+    std::thread::spawn(move || {
+        if let Err(err) = oneclient_protocol::open::url(&url) {
+            tracing::warn!("{err:#}");
+        }
+    });
 }
 
 /// For paths the launcher itself produced, which carry no url scheme.
 pub fn open_path(path: &str) {
-    open_target(path);
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        if let Err(err) = oneclient_protocol::open::path(&path) {
+            tracing::warn!("{err:#}");
+        }
+    });
 }
 
-fn has_allowed_scheme(url: &str) -> bool {
-    let Some((scheme, _)) = url.split_once(':') else {
-        return false;
-    };
+pub fn reveal_file(path: std::path::PathBuf) {
+    std::thread::spawn(move || {
+        if let Err(err) = select_in_file_manager(&path) {
+            tracing::debug!(%err, "failed to select {}, opening its folder", path.display());
+            if let Some(dir) = path.parent()
+                && let Err(err) = oneclient_protocol::open::path(dir)
+            {
+                tracing::warn!("{err:#}");
+            }
+        }
+    });
+}
 
-    ALLOWED_URL_SCHEMES
-        .iter()
-        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+#[cfg(target_os = "windows")]
+fn select_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    std::process::Command::new("explorer")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn()
+        .map(drop)
+}
+
+#[cfg(target_os = "macos")]
+fn select_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    let status = std::process::Command::new("open").arg("-R").arg(path).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("open -R exited with {status}")))
+    }
 }
 
 #[cfg(target_os = "linux")]
-const APPIMAGE_ENV: [&str; 10] = [
-    "LD_LIBRARY_PATH",
-    "PATH",
-    "XDG_DATA_DIRS",
-    "GSETTINGS_SCHEMA_DIR",
-    "PYTHONHOME",
-    "PYTHONPATH",
-    "PERLLIB",
-    "QT_PLUGIN_PATH",
-    "GST_PLUGIN_SYSTEM_PATH",
-    "GST_PLUGIN_SYSTEM_PATH_1_0",
-];
+fn select_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    let uri = url::Url::from_file_path(path)
+        .map_err(|()| std::io::Error::other("not an absolute path"))?;
+    zbus::blocking::Connection::session()
+        .and_then(|connection| {
+            connection.call_method(
+                Some("org.freedesktop.FileManager1"),
+                "/org/freedesktop/FileManager1",
+                Some("org.freedesktop.FileManager1"),
+                "ShowItems",
+                &(vec![uri.as_str()], ""),
+            )
+        })
+        .map(drop)
+        .map_err(std::io::Error::other)
+}
 
+/// winit can't see the desktop color scheme on Linux, so ask the settings portal.
+/// Calls `on_change` with `true` for dark and `false` for light, once at startup and then on
+/// every change. It blocks while the portal is around, so keep it off the UI thread
 #[cfg(target_os = "linux")]
-fn portal_open(target: &str) -> zbus::Result<()> {
-    use std::collections::HashMap;
-    use zbus::zvariant::{Fd, Value};
+pub fn watch_portal_color_scheme(mut on_change: impl FnMut(bool)) -> zbus::Result<()> {
+    use zbus::zvariant::OwnedValue;
 
-    const DESTINATION: &str = "org.freedesktop.portal.Desktop";
-    const PATH: &str = "/org/freedesktop/portal/desktop";
-    const INTERFACE: &str = "org.freedesktop.portal.OpenURI";
+    const NAMESPACE: &str = "org.freedesktop.appearance";
+    const KEY: &str = "color-scheme";
 
     let connection = zbus::blocking::Connection::session()?;
-    let options = HashMap::<&str, Value>::new();
-    if has_allowed_scheme(target) {
-        connection.call_method(
-            Some(DESTINATION),
-            PATH,
-            Some(INTERFACE),
-            "OpenURI",
-            &("", target, options),
-        )?;
-    } else {
-        let file = std::fs::File::open(target)?;
-        connection.call_method(
-            Some(DESTINATION),
-            PATH,
-            Some(INTERFACE),
-            "OpenFile",
-            &("", Fd::from(&file), options),
-        )?;
+    let proxy = zbus::blocking::Proxy::new(
+        &connection,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+    )?;
+    // subscribe before the first read so a change in between is not lost
+    let changes = proxy.receive_signal_with_args("SettingChanged", &[(0, NAMESPACE), (1, KEY)])?;
+    let initial: OwnedValue = proxy
+        .call("ReadOne", &(NAMESPACE, KEY))
+        .or_else(|_| proxy.call("Read", &(NAMESPACE, KEY)))?;
+    if let Some(dark) = scheme_is_dark(&initial) {
+        on_change(dark);
+    }
+    for message in changes {
+        let Ok((_, _, value)) = message.body().deserialize::<(String, String, OwnedValue)>() else {
+            continue;
+        };
+        if let Some(dark) = scheme_is_dark(&value) {
+            on_change(dark);
+        }
     }
     Ok(())
 }
 
+/// 0 is no preference, 1 is dark and 2 is light. `Read` wraps the u32 in an extra variant
 #[cfg(target_os = "linux")]
-fn strip_appimage_env(command: &mut std::process::Command) {
-    let Some(appdir) = std::env::var_os("APPDIR") else {
-        return;
-    };
-    let appdir = appdir.to_string_lossy();
+fn scheme_is_dark(value: &zbus::zvariant::Value<'_>) -> Option<bool> {
+    use zbus::zvariant::Value;
 
-    for key in APPIMAGE_ENV {
-        let Ok(value) = std::env::var(key) else {
-            continue;
-        };
-        let kept = value
-            .split(':')
-            .filter(|entry| !entry.is_empty() && !entry.starts_with(&*appdir))
-            .collect::<Vec<_>>();
-        if kept.is_empty() {
-            command.env_remove(key);
-        } else {
-            command.env(key, kept.join(":"));
-        }
+    match value {
+        Value::U32(1) => Some(true),
+        Value::U32(2) => Some(false),
+        Value::Value(inner) => scheme_is_dark(inner),
+        _ => None,
     }
-}
-
-#[cfg(target_os = "linux")]
-fn open_target(target: &str) {
-    use std::process::Stdio;
-
-    let target = target.to_owned();
-    std::thread::spawn(move || {
-        let Err(err) = portal_open(&target) else {
-            return;
-        };
-        tracing::debug!(%err, "portal failed to open {target}, falling back");
-
-        let opened = open::commands(&target).into_iter().any(|mut command| {
-            strip_appimage_env(&mut command);
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        });
-
-        if !opened {
-            tracing::warn!("failed to open {target}");
-        }
-    });
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open_target(target: &str) {
-    let target = target.to_owned();
-    std::thread::spawn(move || {
-        if let Err(err) = open::that_detached(&target) {
-            tracing::warn!("failed to open {target}: {err}");
-        }
-    });
 }
 
 pub fn copy_image_to_clipboard(path: std::path::PathBuf) {
@@ -242,7 +318,6 @@ pub fn copy_image_to_clipboard(path: std::path::PathBuf) {
 
 pub mod tray {
     use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use freya::prelude::{LaunchConfig, RendererContext};
     use freya::tray::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -250,28 +325,31 @@ pub mod tray {
 
     use crate::constants;
     use crate::i18n::t;
-    use crate::ipc::{self, IpcCommand};
+    use oneclient_cli::ipc::{self, IpcCommand};
 
     const OPEN_ID: &str = "oneclient.open";
     const PLAY_ID: &str = "oneclient.play";
     const STOP_ID: &str = "oneclient.stop";
     const LOGS_ID: &str = "oneclient.logs";
     const QUIT_ID: &str = "oneclient.quit";
+    #[cfg(target_os = "macos")]
+    const HELP_ID: &str = "oneclient.help";
+    #[cfg(target_os = "macos")]
+    const REPORT_ID: &str = "oneclient.report";
+    #[cfg(target_os = "macos")]
+    const HELP_URL: &str = "https://discord.gg/polyfrost";
+    #[cfg(target_os = "macos")]
+    const REPORT_URL: &str = "https://github.com/Polyfrost/OneLauncher/issues/new/choose";
 
     #[cfg(target_os = "macos")]
     const ICON: &[u8] = include_bytes!("../icons/tray.png");
     #[cfg(not(target_os = "macos"))]
     const ICON: &[u8] = include_bytes!("../icons/64x64.png");
 
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
-
     thread_local! {
         static GAME_ITEMS: RefCell<Vec<MenuItem>> = const { RefCell::new(Vec::new()) };
-    }
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(super) fn is_active() -> bool {
-        ACTIVE.load(Ordering::Relaxed)
+        #[cfg(target_os = "macos")]
+        static MENU_BAR: RefCell<Option<Menu>> = const { RefCell::new(None) };
     }
 
     pub(super) fn set_game_running(running: bool) {
@@ -280,22 +358,6 @@ pub mod tray {
                 item.set_enabled(running);
             }
         });
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn available() -> bool {
-        let loaded = ["libayatana-appindicator3.so.1", "libappindicator3.so.1"]
-            .into_iter()
-            .any(|name| unsafe { libloading::Library::new(name) }.is_ok());
-        if !loaded {
-            tracing::warn!("tray icon disabled, appindicator failed to load");
-        }
-        loaded
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub fn available() -> bool {
-        true
     }
 
     pub fn build() -> TrayIcon {
@@ -315,16 +377,20 @@ pub mod tray {
         .expect("failed to build the tray menu");
 
         GAME_ITEMS.with_borrow_mut(|items| *items = vec![stop, logs]);
-        ACTIVE.store(true, Ordering::Relaxed);
 
-        TrayIconBuilder::new()
+        #[cfg(target_os = "macos")]
+        install_menu_bar();
+
+        let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip(constants::WINDOW_TITLE)
-            .with_icon(LaunchConfig::tray_icon(ICON))
-            .with_icon_as_template(cfg!(target_os = "macos"))
-            .with_menu_on_left_click(!cfg!(target_os = "windows"))
-            .build()
-            .expect("failed to create the tray icon")
+            .with_menu_on_left_click(!cfg!(target_os = "windows"));
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_templated(LaunchConfig::tray_icon(ICON));
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(LaunchConfig::tray_icon(ICON));
+
+        builder.build().expect("failed to create the tray icon")
     }
 
     pub fn handle(event: TrayEvent, _ctx: RendererContext<'_>) {
@@ -335,6 +401,10 @@ pub mod tray {
                 STOP_ID => IpcCommand::Stop,
                 LOGS_ID => IpcCommand::Logs,
                 QUIT_ID => IpcCommand::Quit,
+                #[cfg(target_os = "macos")]
+                HELP_ID => return super::open_url(HELP_URL),
+                #[cfg(target_os = "macos")]
+                REPORT_ID => return super::open_url(REPORT_URL),
                 _ => return,
             },
             #[cfg(target_os = "windows")]
@@ -346,6 +416,55 @@ pub mod tray {
             TrayEvent::Icon(_) => return,
         };
         ipc::send(command);
+    }
+
+    /// winit only builds the app menu, so the menu bar had no Help menu. It's set up with the
+    /// tray because menu clicks reach the app through the tray handler
+    #[cfg(target_os = "macos")]
+    fn install_menu_bar() {
+        use freya::tray::menu::Submenu;
+
+        let app_menu = Submenu::with_items(
+            constants::WINDOW_TITLE,
+            true,
+            &[
+                &PredefinedMenuItem::about(None, None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::services(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::hide(None),
+                &PredefinedMenuItem::hide_others(None),
+                &PredefinedMenuItem::show_all(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::quit(None),
+            ],
+        );
+        let help_menu = Submenu::with_items(
+            t("oneclient.tray.menu_bar.help"),
+            true,
+            &[
+                &MenuItem::with_id(HELP_ID, t("oneclient.tray.menu_bar.get_help"), true, None),
+                &MenuItem::with_id(
+                    REPORT_ID,
+                    t("oneclient.tray.menu_bar.report_issue"),
+                    true,
+                    None,
+                ),
+            ],
+        );
+        let (Ok(app_menu), Ok(help_menu)) = (app_menu, help_menu) else {
+            tracing::warn!("failed to build the menu bar");
+            return;
+        };
+
+        let Ok(menu) = Menu::with_items(&[&app_menu, &help_menu]) else {
+            tracing::warn!("failed to build the menu bar");
+            return;
+        };
+        menu.init_for_nsapp();
+        // Gives it the system search field
+        help_menu.set_as_help_menu_for_nsapp();
+        MENU_BAR.with_borrow_mut(|bar| *bar = Some(menu));
     }
 
     fn play_last() {
@@ -363,6 +482,42 @@ pub mod tray {
                 ipc::send(IpcCommand::Launch(cluster.folder_name));
             }
         });
+    }
+}
+
+/// winit drops a maximize request made while the X11 window is still hidden
+/// (rust-windowing/winit#2360), so the request is repeated once the window exists.
+/// Remove this once the winit pinned by freya contains that fix.
+#[cfg(target_os = "linux")]
+fn maximize_on_x11(window: &freya::winit::window::Window) {
+    use freya::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let on_x11 = matches!(
+        window.window_handle().map(|handle| handle.as_raw()),
+        Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
+    );
+    if on_x11 {
+        window.set_maximized(true);
+    }
+}
+
+/// Runs on `WindowCreated` because freya shows the window just before it.
+#[cfg(target_os = "linux")]
+pub struct MaximizeOnShowPlugin;
+
+#[cfg(target_os = "linux")]
+impl freya_winit::plugins::FreyaPlugin for MaximizeOnShowPlugin {
+    fn plugin_id(&self) -> &'static str {
+        "oneclient-maximize-on-show"
+    }
+
+    fn on_event(&mut self, event: &mut freya_winit::plugins::PluginEvent, _handle: PluginHandle) {
+        let freya_winit::plugins::PluginEvent::WindowCreated { window, .. } = event else {
+            return;
+        };
+        if MAIN_WINDOW.get() == Some(window.id()) {
+            maximize_on_x11(window);
+        }
     }
 }
 
@@ -390,7 +545,8 @@ pub mod frame {
 
     static RESIZING: AtomicBool = AtomicBool::new(false);
 
-    pub struct FramePlugin;
+    /// `Some` overrides the GPU detection, from `window_frame_fix` in settings.json
+    pub struct FramePlugin(pub Option<bool>);
 
     impl FreyaPlugin for FramePlugin {
         fn plugin_id(&self) -> &'static str {
@@ -415,11 +571,17 @@ pub mod frame {
                 return;
             };
 
-            match gpu_name.filter(|gpu| {
-                *graphics_driver == "OpenGL" && gpu.contains("Intel") && !gpu.contains("Arc")
-            }) {
-                Some(gpu) => install(hwnd, gpu),
-                None => decorate(window, hwnd),
+            let gpu = gpu_name.unwrap_or("an unknown GPU");
+            let composes_frame = *graphics_driver != "OpenGL"
+                || gpu.contains("NVIDIA")
+                || gpu.contains("Arc")
+                || (gpu.contains(" RX ") && !gpu.contains("Vega"));
+            match self.0 {
+                Some(true) => install(hwnd, gpu),
+                Some(false) => decorate(window, hwnd),
+                None if composes_frame => decorate(window, hwnd),
+                None if gpu.contains("Intel") => install(hwnd, gpu),
+                None => {}
             }
         }
     }
@@ -573,37 +735,41 @@ pub mod macos {
         }
     }
 
-    pub fn set_menu_bar_only(menu_bar_only: bool) {
-        const REGULAR: isize = 0;
-        const ACCESSORY: isize = 1;
-
+    /// Clicking the Dock icon reopens the main window like any other Mac app. winit's app
+    /// delegate doesn't answer `applicationShouldHandleReopen:`, so it's added to its class.
+    /// Call once the event loop exists, the class is registered when it starts
+    pub fn handle_dock_reopen() {
         type Id = *mut core::ffi::c_void;
+
+        // BOOL is one byte on both Intel and Apple silicon
+        unsafe extern "C" fn should_handle_reopen(_: Id, _: Id, _: Id, _: i8) -> i8 {
+            oneclient_cli::ipc::send(oneclient_cli::ipc::IpcCommand::Focus);
+            1
+        }
 
         unsafe {
             unsafe extern "C" {
                 fn objc_getClass(name: *const core::ffi::c_char) -> Id;
                 fn sel_registerName(name: *const core::ffi::c_char) -> Id;
-                fn objc_msgSend();
+                fn class_addMethod(
+                    class: Id,
+                    name: Id,
+                    imp: *const core::ffi::c_void,
+                    types: *const core::ffi::c_char,
+                ) -> bool;
             }
 
-            let class = objc_getClass(c"NSApplication".as_ptr());
+            let class = objc_getClass(c"WinitApplicationDelegate".as_ptr());
             if class.is_null() {
+                tracing::warn!("winit's app delegate is missing, the Dock icon won't reopen the window");
                 return;
             }
-
-            let send: unsafe extern "C" fn() = objc_msgSend;
-            let shared: unsafe extern "C" fn(Id, Id) -> Id = core::mem::transmute(send);
-            let app = shared(class, sel_registerName(c"sharedApplication".as_ptr()));
-            if app.is_null() {
-                return;
-            }
-
-            let set_policy: unsafe extern "C" fn(Id, Id, isize) -> bool =
-                core::mem::transmute(send);
-            set_policy(
-                app,
-                sel_registerName(c"setActivationPolicy:".as_ptr()),
-                if menu_bar_only { ACCESSORY } else { REGULAR },
+            // Fails only if a future winit implements it itself, which is just as good
+            class_addMethod(
+                class,
+                sel_registerName(c"applicationShouldHandleReopen:hasVisibleWindows:".as_ptr()),
+                should_handle_reopen as *const core::ffi::c_void,
+                c"c@:@c".as_ptr(),
             );
         }
     }

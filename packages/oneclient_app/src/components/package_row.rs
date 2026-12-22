@@ -1,6 +1,6 @@
 use freya::prelude::*;
 use freya::router::RouterContext;
-use oneclient_content::packages::ProviderId;
+use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::{BisectRole, SeenStatus};
 
 use crate::components::{ContextMenu, Icon, IconType, toggle_controlled};
@@ -9,13 +9,13 @@ use crate::essential::EssentialPackage;
 use freya::query::UseMutation;
 
 use crate::hooks::{
-    ClusterAction, ClusterMutation, EssentialGuardKind, Guarded, PendingEssential,
+    Actions, ClusterAction, ClusterMutation, EssentialGuardKind, Guarded, PendingEssential,
     disable_warnings, loaded_image, use_cached_image, use_cluster_mutation, use_disable_confirm,
-    use_disable_warnings, use_essential_guard,
+    use_disable_warnings, use_dispatch, use_essential_guard,
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::{ImageFallbackExt, border_all_color};
 use crate::utils::format_size;
 
@@ -26,7 +26,14 @@ pub(crate) const GRID_MIN_W: f32 = 290.;
 const GRID_CARD_PADDING: f32 = 14.;
 const BADGE_STRIP_H: f32 = 20.;
 const BADGE_STRIP_LIFT: f32 = 2.;
-const TAG_LETTER_SPACING: f32 = 0.6;
+/// Tint and outline of a selected card
+const SELECTION_LAYER: i16 = 16;
+/// The grid card's floating badges straddle its bottom edge, so they paint over
+/// the selection outline and cover it the way they cover the card's own border
+const BADGE_STRIP_LAYER: i16 = SELECTION_LAYER + 1;
+/// Catches clicks while selecting, above the badges and everything nested in them,
+/// so clicking a badge still selects the card instead of toggling it
+const SELECTION_INPUT_LAYER: i16 = BADGE_STRIP_LAYER + 16;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum CardLayout {
@@ -43,6 +50,12 @@ impl From<oneclient_core::settings::ViewLayout> for CardLayout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum CopyStatus {
+    Loaded,
+    Skipped,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct PackageEntry {
     pub package_id: String,
@@ -52,6 +65,7 @@ pub struct PackageEntry {
     pub github_url: Option<String>,
     pub name: String,
     pub file_name: String,
+    pub cluster_file_name: String,
     pub author: String,
     pub version: Option<String>,
     pub description: String,
@@ -70,9 +84,7 @@ pub struct PackageEntry {
     pub deleted: bool,
     /// Only set for browser-installed content bundle packages use the bundle update flow
     pub update_available: bool,
-    pub shadowed: bool,
-    /// The user's own copy, older than the bundle's the loader picks over it
-    pub outranked: bool,
+    pub copy_status: Option<CopyStatus>,
     /// Other copies of this mod the loader ignores, folded into this row
     pub copies: Vec<PackageEntry>,
     /// Recency badge state cleared once the user views the list
@@ -81,9 +93,32 @@ pub struct PackageEntry {
     pub bisect_role: Option<BisectRole>,
     pub locked: bool,
     pub modpack: Option<String>,
+    /// RFC 3339 so string order matches time order
+    pub added_at: Option<String>,
+    /// When the installed version was released RFC 3339
+    pub published_at: Option<String>,
+}
+
+pub fn folder_pack_id(name: &str, enabled: bool) -> String {
+    let state = if enabled { "on" } else { "off" };
+    format!("folder:{state}:{name}")
+}
+
+pub fn parse_folder_pack_id(id: &str) -> Option<(&str, bool)> {
+    let (state, name) = id.strip_prefix("folder:")?.split_once(':')?;
+    match state {
+        "on" => Some((name, true)),
+        "off" => Some((name, false)),
+        _ => None,
+    }
 }
 
 impl PackageEntry {
+    pub fn folder_pack(&self) -> Option<(&str, bool)> {
+        (self.package_id.starts_with("folder:") && self.hash.is_none() && !self.is_remote())
+            .then_some((self.file_name.as_str(), self.enabled))
+    }
+
     pub fn is_remote(&self) -> bool {
         self.provider != ProviderId::Local
     }
@@ -97,6 +132,10 @@ impl PackageEntry {
         self.update_available && self.is_remote() && !self.in_bundle()
     }
 
+    pub fn update_checkable(&self) -> bool {
+        self.installed && self.hash.is_some() && self.is_remote() && !self.in_bundle()
+    }
+
     pub fn recency_badge(&self) -> Option<Element> {
         match self.seen_status {
             SeenStatus::New => Some(new_badge()),
@@ -105,13 +144,38 @@ impl PackageEntry {
         }
     }
 
+    pub fn added_label(&self) -> Option<String> {
+        self.copy_status?;
+        let added = chrono::DateTime::parse_from_rfc3339(self.added_at.as_deref()?).ok()?;
+        Some(tf(
+            "oneclient.components.package_row.added",
+            &[&crate::ui::fmt_local_datetime(added)],
+        ))
+    }
+
+    pub fn copy_badge(&self) -> Option<Element> {
+        match self.copy_status? {
+            CopyStatus::Loaded => Some(status_tag(
+                t("oneclient.components.package_row.loaded"),
+                colors::success(),
+            )),
+            CopyStatus::Skipped => Some(pill(
+                None,
+                t("oneclient.components.package_row.skipped").to_string(),
+                colors::fg_secondary(),
+            )),
+        }
+    }
+
     pub fn bisect_badge(&self) -> Option<Element> {
         let role = self.bisect_role?;
         let accent = match role {
-            BisectRole::Testing | BisectRole::Helper => colors::brand(),
-            BisectRole::Waiting => colors::fg_secondary(),
+            BisectRole::Testing | BisectRole::Helper | BisectRole::Required => colors::brand(),
+            BisectRole::Waiting | BisectRole::KeptOff | BisectRole::Omitted => {
+                colors::fg_secondary()
+            }
             BisectRole::Cleared => colors::success(),
-            BisectRole::Found => colors::danger(),
+            BisectRole::Found | BisectRole::Problem | BisectRole::Unresolvable => colors::danger(),
         };
         Some(status_tag(role.label(), accent))
     }
@@ -122,6 +186,7 @@ pub struct PackageRow {
     item: PackageEntry,
     cluster_id: i64,
     package_type: &'static str,
+    content_type: ContentType,
     layout: CardLayout,
     on_context: EventHandler<(f32, f32)>,
     selected: bool,
@@ -132,11 +197,17 @@ pub struct PackageRow {
 }
 
 impl PackageRow {
-    pub fn new(item: PackageEntry, cluster_id: i64, package_type: &'static str) -> Self {
+    pub fn new(
+        item: PackageEntry,
+        cluster_id: i64,
+        package_type: &'static str,
+        content_type: ContentType,
+    ) -> Self {
         Self {
             item,
             cluster_id,
             package_type,
+            content_type,
             layout: CardLayout::List,
             on_context: (|_| {}).into(),
             selected: false,
@@ -176,7 +247,7 @@ impl PackageRow {
 }
 
 impl KeyExt for PackageRow {
-    fn write_key(&mut self) -> &mut DiffKey {
+    fn key_mut(&mut self) -> &mut DiffKey {
         &mut self.key
     }
 }
@@ -200,10 +271,12 @@ impl Component for PackageRow {
         let icon = package_icon(&item, &icon_query, icon_size);
 
         let on_toggle: EventHandler<()> = {
-            let action = toggle_action(&item, cluster_id, !item.enabled).filter(|_| !item.locked);
+            let action = toggle_action(&item, cluster_id, self.content_type, !item.enabled)
+                .filter(|_| !item.locked);
             let item = item.clone();
             let warnings = disable_warnings(&warnings_query);
             let pending_disable = use_disable_confirm();
+            let dispatch = use_dispatch();
             (move |()| {
                 let Some(action) = action.clone() else {
                     return;
@@ -211,13 +284,14 @@ impl Component for PackageRow {
                 // Switching one off can take other packages with it, so it goes
                 // through the impact check rather than straight to the flag.
                 // Switching one on never does.
-                if item.enabled {
+                if item.enabled && item.folder_pack().is_none() {
                     guard_disable(
                         disable_request(&[&item], cluster_id, item.name.clone()),
                         &[&item],
                         warnings.clone(),
                         guard,
                         pending_disable,
+                        dispatch.clone(),
                     );
                     return;
                 }
@@ -259,18 +333,24 @@ impl Component for PackageRow {
         };
 
         let on_select = self.on_select.clone();
+        let highlight = (self.selecting && self.selected).then(|| {
+            rect()
+                .position(Position::new_absolute().top(0.).left(0.))
+                .width(Size::percent(100.))
+                .height(Size::percent(100.))
+                .layer(Layer::Relative(SELECTION_LAYER))
+                .corner_radius(rounded(radius))
+                .background(colors::brand().with_a(28))
+                .border(border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner))
+                .into_element()
+        });
         let overlay = self.selecting.then(|| {
             rect()
                 .position(Position::new_absolute().top(0.).left(0.))
                 .width(Size::percent(100.))
                 .height(Size::percent(100.))
-                .layer(Layer::Relative(16))
-                .corner_radius(CornerRadius::new_all(radius))
-                .maybe(self.selected, |el| {
-                    el.background(colors::brand().with_a(28)).border(
-                        border_all_color(2., colors::brand()).alignment(BorderAlignment::Inner),
-                    )
-                })
+                .layer(Layer::Relative(SELECTION_INPUT_LAYER))
+                .corner_radius(rounded(radius))
                 .cursor(CursorIcon::Pointer)
                 .on_press(move |_| on_select.call(()))
                 .on_secondary_down(on_secondary(on_context))
@@ -281,6 +361,7 @@ impl Component for PackageRow {
             .width(Size::fill())
             .height(Size::fill())
             .child(card)
+            .maybe_child(highlight)
             .maybe_child(overlay)
     }
 }
@@ -288,8 +369,17 @@ impl Component for PackageRow {
 pub(crate) fn toggle_action(
     item: &PackageEntry,
     cluster_id: i64,
+    content_type: ContentType,
     enabled: bool,
 ) -> Option<ClusterAction> {
+    if let Some((name, _)) = item.folder_pack() {
+        return Some(ClusterAction::SetFolderPackEnabled {
+            cluster_id,
+            content_type,
+            name: name.to_string(),
+            enabled,
+        });
+    }
     set_enabled_action(
         cluster_id,
         item.hash.as_deref(),
@@ -328,6 +418,7 @@ pub(crate) fn disable_request(
         name,
         roots,
         bundles,
+        warned: Vec::new(),
     }
 }
 
@@ -357,6 +448,15 @@ pub(crate) fn set_enabled_action(
 }
 
 pub(crate) fn bundled_delete_action(item: &PackageEntry, cluster_id: i64) -> Option<ClusterAction> {
+    if let Some(bundle_name) = item.bundle_name.clone() {
+        return Some(ClusterAction::SetBundlePackageRemoved {
+            cluster_id,
+            bundle_name,
+            package_id: item.package_id.clone(),
+            hash: item.hash.clone(),
+            removed: !item.deleted,
+        });
+    }
     let hash = item.hash.clone()?;
     Some(if item.deleted {
         ClusterAction::SetArtifactEnabled {
@@ -392,7 +492,7 @@ pub(crate) fn run_guarded(
     cluster: UseMutation<ClusterMutation>,
     mut guard: State<Option<PendingEssential>>,
 ) {
-    let Some(body) = guard_body(targets, &name, warnings) else {
+    let Some((body, _)) = guard_body(targets, &name, warnings) else {
         cluster.mutate(action);
         return;
     };
@@ -405,16 +505,26 @@ pub(crate) fn run_guarded(
 }
 
 pub(crate) fn guard_disable(
-    request: DisableRequest,
+    mut request: DisableRequest,
     targets: &[&PackageEntry],
     warnings: Option<oneclient_core::DisableWarnings>,
     mut guard: State<Option<PendingEssential>>,
     pending_disable: State<Option<disable::PendingDisable>>,
+    dispatch: Actions,
 ) {
-    let Some(body) = guard_body(targets, &request.name, warnings) else {
-        disable::request(request, pending_disable);
+    let acknowledged = crate::launcher::state()
+        .map(|state| state.settings.read().acknowledged_disable_warnings.clone())
+        .unwrap_or_default();
+    let targets: Vec<&PackageEntry> = targets
+        .iter()
+        .copied()
+        .filter(|p| !acknowledged.contains(&p.package_id))
+        .collect();
+    let Some((body, warned)) = guard_body(&targets, &request.name, warnings) else {
+        disable::request(request, pending_disable, dispatch);
         return;
     };
+    request.warned = warned;
     guard.set(Some(PendingEssential {
         name: request.name.clone(),
         body,
@@ -427,22 +537,22 @@ fn guard_body(
     targets: &[&PackageEntry],
     name: &str,
     warnings: Option<oneclient_core::DisableWarnings>,
-) -> Option<String> {
+) -> Option<(String, Vec<String>)> {
     let warned: Vec<(&PackageEntry, String)> = targets
         .iter()
         .filter_map(|p| Some((*p, disable_warning_body(p, warnings.clone())?)))
         .collect();
-    match warned.as_slice() {
-        [] => None,
-        [(p, body)] if p.name == name => Some(body.clone()),
-        _ => Some(
-            warned
-                .iter()
-                .map(|(p, body)| format!("**{}**\n\n{body}", p.name))
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        ),
-    }
+    let body = match warned.as_slice() {
+        [] => return None,
+        [(p, body)] if p.name == name => body.clone(),
+        _ => warned
+            .iter()
+            .map(|(p, body)| format!("**{}**\n\n{body}", p.name))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    };
+    let ids = warned.iter().map(|(p, _)| p.package_id.clone()).collect();
+    Some((body, ids))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -452,9 +562,11 @@ pub fn package_context_menu(
     item: &PackageEntry,
     cluster_id: i64,
     package_type: &'static str,
+    content_type: ContentType,
     on_delete: EventHandler<(String, String)>,
     on_bundled: Option<EventHandler<()>>,
     on_select: EventHandler<()>,
+    on_check_update: Option<EventHandler<()>>,
 ) -> ContextMenu {
     let mut menu = ContextMenu::new(x, y).title(item.name.clone()).action(
         IconType::Check,
@@ -490,15 +602,28 @@ pub fn package_context_menu(
         );
     }
 
-    if let Some(hash) = item.hash.clone() {
+    if item.hash.is_some() {
+        let file_name = item.cluster_file_name.clone();
         menu = menu.action(
             IconType::Folder,
             t("oneclient.components.package_row.view_in_folder"),
-            EventHandler::new_current(move |()| reveal_in_store(hash.clone())),
+            EventHandler::new_current(move |()| {
+                reveal_in_cluster(cluster_id, content_type, file_name.clone())
+            }),
         );
     }
 
-    if let Some(on_bundled) = on_bundled.filter(|_| item.in_bundle() && item.installed) {
+    if let Some(on_check_update) = on_check_update {
+        menu = menu.action(
+            IconType::RefreshCw01,
+            t("oneclient.components.package_row.check_update"),
+            on_check_update,
+        );
+    }
+
+    if let Some(on_bundled) =
+        on_bundled.filter(|_| item.in_bundle() && item.opted_in && !item.locked)
+    {
         menu = if item.deleted {
             menu.separator().action(
                 IconType::RefreshCcw02,
@@ -514,17 +639,19 @@ pub fn package_context_menu(
         };
     }
 
-    if item.installed && !item.in_bundle() {
-        let hash = item.hash.clone();
+    let delete_key = item.hash.clone().or_else(|| {
+        item.folder_pack()
+            .map(|(name, enabled)| folder_pack_id(name, enabled))
+    });
+    if item.installed
+        && !item.in_bundle()
+        && let Some(hash) = delete_key
+    {
         let name = item.name.clone();
         menu = menu.separator().danger_action(
             IconType::Trash01,
             t("oneclient.common.delete"),
-            move |()| {
-                if let Some(hash) = &hash {
-                    on_delete.call((name.clone(), hash.clone()));
-                }
-            },
+            move |()| on_delete.call((name.clone(), hash.clone())),
         );
     }
 
@@ -559,9 +686,12 @@ fn list_card(
         .cross_align(Alignment::Center)
         .spacing(12.)
         .padding(Gaps::new_all(10.))
-        .corner_radius(CornerRadius::new_all(8.))
+        .corner_radius(rounded(8.))
         .background(colors::card())
         .content(Content::Flex)
+        .maybe(item.copy_status == Some(CopyStatus::Skipped), |el| {
+            el.opacity(0.5)
+        })
         .on_secondary_down(on_secondary(on_context.clone()))
         .child(package_info(item, package_type, cluster_id, icon))
         .maybe_child(on_copies.map(|on_press| copies_button(copies, on_press)))
@@ -587,18 +717,22 @@ pub(crate) fn grid_card(
     let title = item.name.clone();
     let hovering = *hovered.read();
 
-    let bg = match (enabled, hovering) {
-        (_, true) => colors::component_bg_hover(),
-        (true, false) => colors::component_bg(),
-        (false, false) => colors::component_bg_disabled(),
+    let alpha = if enabled && item.copy_status != Some(CopyStatus::Skipped) {
+        255u8
+    } else {
+        115u8
     };
 
-    let alpha = if enabled { 255u8 } else { 115u8 };
+    let bg = match (enabled, hovering) {
+        (_, true) => colors::component_bg_hover().with_a(alpha),
+        (true, false) => colors::brand().with_a(scale_a(alpha, 38. / 255.)),
+        (false, false) => colors::component_bg_disabled().with_a(alpha),
+    };
 
-    let border = if !hovering {
-        colors::component_border()
-    } else {
-        colors::component_border_hover()
+    let border = match (enabled, hovering) {
+        (_, true) => colors::component_border_hover(),
+        (true, false) => colors::brand(),
+        (false, false) => colors::component_border(),
     };
 
     let header = rect()
@@ -616,7 +750,7 @@ pub(crate) fn grid_card(
                 .child(
                     label()
                         .text(title)
-                        .font_size(14.)
+                        .font_size(text_size(14.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .max_lines(1)
                         .text_overflow(TextOverflow::Ellipsis)
@@ -635,7 +769,7 @@ pub(crate) fn grid_card(
     let description = (!item.description.is_empty()).then(|| {
         label()
             .text(item.description.clone())
-            .font_size(11.)
+            .font_size(text_size(11.))
             .line_height(1.45)
             .max_lines(2)
             .text_overflow(TextOverflow::Ellipsis)
@@ -645,8 +779,7 @@ pub(crate) fn grid_card(
     });
 
     let badged = item.is_outdated()
-        || item.shadowed
-        || item.outranked
+        || item.copy_status.is_some()
         || item.bisect_role.is_some()
         || item.modpack.is_some()
         || item.recency_badge().is_some()
@@ -661,14 +794,14 @@ pub(crate) fn grid_card(
                 Position::new_absolute()
                     .bottom(-(GRID_CARD_PADDING + BADGE_STRIP_H / 2.) + BADGE_STRIP_LIFT),
             )
+            .layer(Layer::Relative(BADGE_STRIP_LAYER))
             .main_align(Alignment::End)
             .cross_align(Alignment::Center)
             .spacing(4.)
             .maybe_child(on_copies.map(|on_press| copies_button(copies, on_press)))
             .maybe_child(item.modpack.as_deref().map(modpack_badge))
             .maybe_child(item.is_outdated().then(outdated_badge))
-            .maybe_child(item.shadowed.then(shadowed_badge))
-            .maybe_child(item.outranked.then(outranked_badge))
+            .maybe_child(item.copy_badge())
             .maybe_child(item.bisect_badge())
             .maybe_child(item.recency_badge())
             .into_element()
@@ -680,8 +813,8 @@ pub(crate) fn grid_card(
         .height(Size::fill())
         .spacing(9.)
         .padding(Gaps::new_all(GRID_CARD_PADDING))
-        .corner_radius(CornerRadius::new_all(6.))
-        .background(bg.with_a(alpha))
+        .corner_radius(rounded(6.))
+        .background(bg)
         .border(border_all_color(1., border))
         .content(Content::Flex)
         .cursor(CursorIcon::Pointer)
@@ -759,6 +892,9 @@ fn grid_meta(
             muted,
         ));
     }
+    if let Some(added) = item.added_label() {
+        parts.push(meta_text(added, muted));
+    }
     if let Some(version) = &item.version {
         parts.push(meta_text(version.clone(), muted));
     }
@@ -823,7 +959,7 @@ impl Component for SourceLink {
 pub(crate) fn meta_text(text: String, color: Color) -> Element {
     label()
         .text(text)
-        .font_size(11.)
+        .font_size(text_size(11.))
         .max_lines(1)
         .color(color)
         .into_element()
@@ -847,7 +983,7 @@ impl Component for KebabButton {
             .center()
             .width(Size::px(26.))
             .height(Size::px(26.))
-            .corner_radius(CornerRadius::new_all(6.))
+            .corner_radius(rounded(6.))
             .background(if *hovered.read() {
                 colors::ghost_overlay_hover()
             } else {
@@ -875,26 +1011,31 @@ impl Component for KebabButton {
     }
 }
 
-fn reveal_in_store(hash: String) {
+fn reveal_in_cluster(cluster_id: i64, content_type: ContentType, file_name: String) {
     spawn(async move {
         let Ok(state) = crate::launcher::state() else {
             return;
         };
-        let row = match oneclient_db::dao::artifact::get_artifact_by_hash(&state.services.db, &hash)
-            .await
+        use oneclient_content::packages::{PackageStore, store::materialized_root};
+        let cluster = match PackageStore::get_cluster(cluster_id, &state.services.content()).await
         {
-            Ok(Some(row)) => row,
-            Ok(None) => return,
+            Ok(cluster) => cluster,
             Err(err) => {
-                tracing::warn!(%err, "failed to look up artifact for reveal");
+                tracing::warn!(%err, "failed to look up cluster for reveal");
                 return;
             }
         };
-        let Ok(path) = oneclient_content::packages::store::artifact_absolute_path(&row.path) else {
+        let Some((root, _)) = materialized_root(&cluster, content_type).await else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            crate::platform::open_path(&dir.to_string_lossy());
+        let dir = root.join(content_type.folder_name());
+        let file = [file_name.clone(), format!("{file_name}.disabled")]
+            .into_iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.exists());
+        match file {
+            Some(file) => crate::platform::reveal_file(file),
+            None => crate::platform::open_path(&dir.to_string_lossy()),
         }
     });
 }
@@ -910,6 +1051,20 @@ fn package_info(
     let package_id = item.package_id.clone();
     let package_type = package_type.to_string();
     let title = item.name.clone();
+    let author = (!item.author.is_empty()).then(|| {
+        tf(
+            "oneclient.components.package_row.by_author",
+            &[&item.author],
+        )
+    });
+    // Copies of one mod often differ only by version, which is why one got skipped
+    let version = item.copy_status.as_ref().and_then(|_| item.version.clone());
+    let byline = author
+        .into_iter()
+        .chain(item.added_label())
+        .chain(version)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ");
 
     rect()
         .horizontal()
@@ -942,7 +1097,7 @@ fn package_info(
                         .child(
                             label()
                                 .text(title)
-                                .font_size(15.)
+                                .font_size(text_size(15.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .max_lines(1)
                                 .text_overflow(TextOverflow::Ellipsis)
@@ -967,19 +1122,15 @@ fn package_info(
                         })
                         .maybe_child(item.modpack.as_deref().map(modpack_badge))
                         .maybe_child(item.is_outdated().then(outdated_badge))
-                        .maybe_child(item.shadowed.then(shadowed_badge))
-                        .maybe_child(item.outranked.then(outranked_badge))
+                        .maybe_child(item.copy_badge())
                         .maybe_child(item.bisect_badge())
                         .maybe_child(item.recency_badge()),
                 )
-                .maybe(!item.author.is_empty(), |el| {
+                .maybe(!byline.is_empty(), |el| {
                     el.child(
                         label()
-                            .text(tf(
-                                "oneclient.components.package_row.by_author",
-                                &[&item.author],
-                            ))
-                            .font_size(10.)
+                            .text(byline)
+                            .font_size(text_size(10.))
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
@@ -990,7 +1141,7 @@ fn package_info(
                     el.child(
                         label()
                             .text(item.description.clone())
-                            .font_size(11.)
+                            .font_size(text_size(11.))
                             .max_lines(2)
                             .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
@@ -1021,7 +1172,7 @@ pub(crate) fn remote_icon(
             .width(Size::px(size))
             .height(Size::px(size))
             .aspect_ratio(AspectRatio::Min)
-            .corner_radius(CornerRadius::new_all(8.))
+            .corner_radius(rounded(8.))
             .fallback(icon_box(IconType::DotsGrid, size))
             .into_element(),
 
@@ -1035,7 +1186,7 @@ pub(crate) fn icon_box(icon: IconType, size: f32) -> Element {
         .center()
         .width(Size::px(size))
         .height(Size::px(size))
-        .corner_radius(CornerRadius::new_all(8.))
+        .corner_radius(rounded(8.))
         .background(colors::component_bg())
         .child(
             Icon::new(icon)
@@ -1050,7 +1201,7 @@ pub(crate) fn meta_size(size: u64) -> impl IntoElement {
         .maybe_child((size > 0).then(|| {
             label()
                 .text(format_size(size))
-                .font_size(11.)
+                .font_size(text_size(11.))
                 .color(colors::fg_secondary())
         }))
         .into_element()
@@ -1095,22 +1246,6 @@ fn copies_button(ignored: usize, on_press: EventHandler<()>) -> Element {
         .into_element()
 }
 
-fn shadowed_badge() -> Element {
-    pill(
-        None,
-        t("oneclient.components.package_row.shadowed").to_string(),
-        colors::brand(),
-    )
-}
-
-fn outranked_badge() -> Element {
-    pill(
-        None,
-        t("oneclient.components.package_row.outranked").to_string(),
-        colors::brand(),
-    )
-}
-
 fn new_badge() -> Element {
     status_tag(t("oneclient.components.package_row.new"), colors::success())
 }
@@ -1124,20 +1259,19 @@ fn updated_badge() -> Element {
 
 fn status_tag(text: impl Into<String>, accent: Color) -> Element {
     rect()
-        .corner_radius(CornerRadius::new_all(4.))
+        .corner_radius(rounded(4.))
         .background(colors::component_bg())
         .child(
             rect()
-                .padding(Gaps::new(1., 6., 3., 6. + TAG_LETTER_SPACING))
-                .corner_radius(CornerRadius::new_all(4.))
+                .padding(Gaps::new(1., 6., 2., 6.))
+                .corner_radius(rounded(4.))
                 .background(accent.with_a(38))
                 .border(border_all_color(1., accent.with_a(96)))
                 .child(
                     label()
-                        .text(text.into().to_uppercase())
-                        .font_size(9.)
-                        .font_weight(FontWeight::BOLD)
-                        .letter_spacing(TAG_LETTER_SPACING)
+                        .text(text.into())
+                        .font_size(text_size(10.))
+                        .font_weight(FontWeight::SEMI_BOLD)
                         .color(accent),
                 ),
         )
@@ -1178,14 +1312,14 @@ pub(crate) fn pill(icon: Option<Element>, text: String, accent: Color) -> Elemen
         .cross_align(Alignment::Center)
         .spacing(4.)
         .padding(Gaps::new_symmetric(2., 8.))
-        .corner_radius(CornerRadius::new_all(999.))
+        .corner_radius(rounded(999.))
         .border(border_all_color(1., colors::component_border()))
         .background(colors::component_bg())
         .maybe_child(icon)
         .child(
             label()
                 .text(text)
-                .font_size(10.)
+                .font_size(text_size(10.))
                 .font_weight(FontWeight::MEDIUM)
                 .color(accent),
         )

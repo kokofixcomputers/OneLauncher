@@ -1,8 +1,10 @@
 mod account;
+mod bundle_picker;
 mod bundles;
 mod language;
 mod location;
 mod migration;
+mod parallax_grid;
 mod preferences;
 mod selection;
 mod summary;
@@ -12,10 +14,12 @@ pub(crate) mod test_support;
 mod welcome;
 
 pub(crate) use selection::{
-    archive_selected, default_selection, is_default_bundle, pkg_key, set_archive_selected,
+    UNCREATED_CLUSTER, bundle_plan, bundle_taken, default_selection,
+    is_default_bundle, is_default_file, pkg_key, set_archive_selected,
 };
 
 pub use account::OnboardingAccount;
+pub use bundle_picker::OnboardingBundlePicker;
 pub use bundles::OnboardingBundles;
 pub use language::OnboardingLanguage;
 pub use location::OnboardingLocation;
@@ -36,11 +40,11 @@ use crate::Route;
 use crate::components::{Button, Icon, IconType};
 use crate::hooks::{has_migration_data, use_migration, use_onboarding_selection};
 use crate::i18n::t;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, entrance_motion_layer};
 
 pub fn onboarding_total(has_migration: bool, picks_location: bool) -> usize {
-    7 + usize::from(has_migration) + usize::from(picks_location)
+    8 + usize::from(has_migration) + usize::from(picks_location)
 }
 
 pub fn onboarding_step_index(route: &Route, has_migration: bool, picks_location: bool) -> usize {
@@ -54,9 +58,10 @@ pub fn onboarding_step_index(route: &Route, has_migration: bool, picks_location:
         Route::OnboardingMigration {} => 2 + location,
         Route::OnboardingLanguage {} => 2 + shift,
         Route::OnboardingAccount {} => 3 + shift,
-        Route::OnboardingBundles {} => 4 + shift,
-        Route::OnboardingPreferences {} => 5 + shift,
-        Route::OnboardingSummary {} => 6 + shift,
+        Route::OnboardingBundlePicker {} => 4 + shift,
+        Route::OnboardingBundles {} => 5 + shift,
+        Route::OnboardingPreferences {} => 6 + shift,
+        Route::OnboardingSummary {} => 7 + shift,
         _ => 0,
     }
 }
@@ -94,7 +99,7 @@ pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
 
     use_side_effect_with_deps(&anim_finished, move |&finished| {
         if finished {
-            Platform::get().send(UserEvent::RequestRedraw);
+            Platform::get().current_window().request_redraw();
         }
     });
 
@@ -117,41 +122,99 @@ pub(crate) fn onboarding_slide(content: impl IntoElement) -> impl IntoElement {
         .into_element()
 }
 
+const COMPACT_PAGE_WIDTH: f32 = 1100.;
+const SHORT_PAGE_HEIGHT: f32 = 720.;
+
+/// Narrow windows drop the illustration column (see `onboarding_page`)
+pub(crate) fn onboarding_compact() -> bool {
+    Platform::get().current_window().root_size.read().width < COMPACT_PAGE_WIDTH
+}
+
+/// Narrow or short windows, where steps should tighten up to keep their choices on screen
+pub(crate) fn onboarding_dense() -> bool {
+    let size = *Platform::get().current_window().root_size.read();
+    onboarding_needs_scroll(size.width, size.height)
+}
+
+fn onboarding_needs_scroll(width: f32, height: f32) -> bool {
+    width < COMPACT_PAGE_WIDTH || height < SHORT_PAGE_HEIGHT
+}
+
 pub(crate) fn onboarding_page(
     illustration: impl IntoElement,
     content: impl IntoElement,
     nav: impl IntoElement,
 ) -> impl IntoElement {
+    // Below this width the illustration would squeeze the step into a sliver, so it drops out
+    // and the step takes the whole width, scrolling if it is still too tall
+    let size = *Platform::get().current_window().root_size.read();
+    let compact = size.width < COMPACT_PAGE_WIDTH;
+    let scrollable = onboarding_needs_scroll(size.width, size.height);
+
+    let body = if compact {
+        ScrollView::new()
+            .width(Size::fill())
+            .height(Size::fill())
+            .child(
+                rect()
+                    .vertical()
+                    .width(Size::fill())
+                    .padding(Gaps::new(16., 40., 20., 40.))
+                    .child(content),
+            )
+            .into_element()
+    } else {
+        let content = rect()
+            .vertical()
+            .width(Size::fill())
+            .padding(Gaps::new(48., 80., 40., 24.))
+            .child(content);
+        let details = if scrollable {
+            ScrollView::new()
+                .width(Size::flex(1.0))
+                .height(Size::fill())
+                .child(content)
+                .into_element()
+        } else {
+            rect()
+                .width(Size::flex(1.0))
+                .height(Size::fill())
+                .vertical()
+                .main_align(Alignment::Center)
+                .child(content)
+                .into_element()
+        };
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::fill())
+            .content(Content::Flex)
+            .child(
+                rect()
+                    .width(Size::flex(1.0))
+                    .height(Size::fill())
+                    .center()
+                    .padding(Gaps::new_all(48.))
+                    .child(illustration),
+            )
+            .child(details)
+            .into_element()
+    };
+
     rect()
         .vertical()
         .width(Size::fill())
         .height(Size::fill())
         .content(Content::Flex)
-        .child(onboarding_slide(
+        .child(onboarding_slide(body))
+        // Marks where scrolled content ends so it doesn't look cut off under the buttons
+        .maybe_child(scrollable.then(|| {
             rect()
-                .horizontal()
                 .width(Size::fill())
-                .height(Size::fill())
-                .content(Content::Flex)
-                .child(
-                    rect()
-                        .width(Size::flex(1.0))
-                        .height(Size::fill())
-                        .center()
-                        .padding(Gaps::new_all(48.))
-                        .child(illustration),
-                )
-                .child(
-                    rect()
-                        .vertical()
-                        .width(Size::flex(1.0))
-                        .height(Size::fill())
-                        .main_align(Alignment::Center)
-                        .padding(Gaps::new(48., 80., 24., 24.))
-                        .spacing(24.)
-                        .child(content),
-                ),
-        ))
+                .height(Size::px(1.))
+                .background(colors::component_border())
+                .into_element()
+        }))
         .child(nav)
         .into_element()
 }
@@ -213,7 +276,14 @@ pub(crate) fn choice_row(
     active: bool,
     on_press: impl FnMut(()) + 'static,
 ) -> Element {
-    choice_row_sized(title, subtitle, active, Size::auto(), on_press)
+    choice_row_sized(
+        title,
+        subtitle,
+        active,
+        Size::auto(),
+        colors::fg_primary(),
+        on_press,
+    )
 }
 
 pub(crate) fn choice_row_sized(
@@ -221,11 +291,12 @@ pub(crate) fn choice_row_sized(
     subtitle: &str,
     active: bool,
     height: Size,
+    fg: Color,
     on_press: impl FnMut(()) + 'static,
 ) -> Element {
     let mut on_press = on_press;
     let border_color = if active {
-        colors::fg_primary()
+        fg
     } else {
         colors::component_border()
     };
@@ -238,7 +309,7 @@ pub(crate) fn choice_row_sized(
         .cross_align(Alignment::Center)
         .spacing(10.)
         .padding(Gaps::new_symmetric(8., 12.))
-        .corner_radius(CornerRadius::new_all(8.))
+        .corner_radius(rounded(8.))
         .border(border_all_color(1., border_color))
         .a11y_role(AccessibilityRole::Button)
         .cursor(CursorIcon::Pointer)
@@ -251,19 +322,19 @@ pub(crate) fn choice_row_sized(
                 .child(
                     label()
                         .text(title.to_string())
-                        .font_size(13.)
+                        .font_size(text_size(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .color(colors::fg_primary()),
+                        .color(fg),
                 )
                 .maybe_child((!subtitle.is_empty()).then(|| {
                     label()
                         .text(subtitle.to_string())
-                        .font_size(11.)
-                        .color(colors::fg_primary())
+                        .font_size(text_size(11.))
+                        .color(fg)
                         .into_element()
                 })),
         )
-        .maybe_child(active.then(|| Icon::new(IconType::Check).size(15.)))
+        .maybe_child(active.then(|| Icon::new(IconType::Check).size(15.).color(fg)))
         .into_element()
 }
 
@@ -292,7 +363,7 @@ pub(crate) fn version_chip(
         .height(Size::px(32.))
         .center()
         .padding(Gaps::new_symmetric(0., 14.))
-        .corner_radius(CornerRadius::new_all(999.))
+        .corner_radius(rounded(999.))
         .background(bg)
         .border(border_all_color(1.5, border))
         .a11y_role(AccessibilityRole::Button)
@@ -301,7 +372,7 @@ pub(crate) fn version_chip(
         .child(
             label()
                 .text(text.to_string())
-                .font_size(13.)
+                .font_size(text_size(13.))
                 .font_weight(FontWeight::MEDIUM)
                 .color(fg),
         )
@@ -316,14 +387,14 @@ pub(crate) fn step_heading(title: &str, subtitle: &str) -> impl IntoElement {
         .child(
             label()
                 .text(title.to_string())
-                .font_size(36.)
+                .font_size(text_size(36.))
                 .font_weight(FontWeight::BOLD)
                 .color(colors::fg_primary()),
         )
         .child(
             label()
                 .text(subtitle.to_string())
-                .font_size(16.)
+                .font_size(text_size(16.))
                 .color(colors::fg_secondary()),
         )
         .into_element()
@@ -332,6 +403,13 @@ pub(crate) fn step_heading(title: &str, subtitle: &str) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onboarding_keeps_content_scrollable_in_wide_short_windows() {
+        assert!(onboarding_needs_scroll(1240., 600.));
+        assert!(onboarding_needs_scroll(820., 900.));
+        assert!(!onboarding_needs_scroll(1240., 900.));
+    }
 
     fn flow(has_migration: bool, picks_location: bool) -> Vec<Route> {
         let mut routes = vec![Route::OnboardingWelcome {}];
@@ -349,6 +427,7 @@ mod tests {
         routes.extend([
             Route::OnboardingLanguage {},
             Route::OnboardingAccount {},
+            Route::OnboardingBundlePicker {},
             Route::OnboardingBundles {},
             Route::OnboardingPreferences {},
             Route::OnboardingSummary {},

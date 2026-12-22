@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use oneclient_events::EventBus;
-use reqwest::{ClientBuilder, Response};
+use reqwest::header::HeaderMap;
+use reqwest::{ClientBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
 
@@ -12,6 +14,8 @@ use crate::request::HttpRequest;
 use crate::response::{ResponseExt, ResponseOptions};
 
 const MAX_THROTTLE_RETRIES: u32 = 6;
+
+const MAX_BODY_ATTEMPTS: u32 = 3;
 
 const MAX_INFLIGHT_REQUESTS: usize = 64;
 
@@ -79,6 +83,7 @@ fn apply_curseforge_auth(
 #[derive(Clone)]
 pub struct RequestClient {
     client: reqwest::Client,
+    http1: reqwest::Client,
     semaphore: Arc<Semaphore>,
     /// Shared across every clone so a settings save is visible to in-flight
     /// handles
@@ -101,23 +106,27 @@ impl RequestClient {
     }
 
     pub fn new(config: NetConfig) -> Result<Self, RequestError> {
-        let mut builder = ClientBuilder::new()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(std::time::Duration::from_secs(30))
-            .timeout(std::time::Duration::from_mins(10))
-            .tls_backend_rustls()
-            .user_agent(format!(
-                "OneClient {} ({})",
-                env!("CARGO_PKG_VERSION"),
-                env!("CARGO_PKG_HOMEPAGE")
-            ));
+        crate::install_crypto_provider();
+        let builder = || {
+            ClientBuilder::new()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(30))
+                .timeout(std::time::Duration::from_mins(10))
+                .tls_backend_rustls()
+                .user_agent(format!(
+                    "OneClient {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("CARGO_PKG_HOMEPAGE")
+                ))
+                .no_hickory_dns()
+        };
 
-        builder = builder.no_hickory_dns();
-
-        let client = builder.build()?;
+        let client = builder().build()?;
+        let http1 = builder().http1_only().build()?;
 
         Ok(Self {
             client,
+            http1,
             semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS)),
             config: Arc::new(ArcSwap::from_pointee(config)),
         })
@@ -163,7 +172,12 @@ impl RequestClient {
                 None
             };
 
-            match self.client.execute(active_request).await {
+            let http = if request.options.own_connection {
+                &self.http1
+            } else {
+                &self.client
+            };
+            match http.execute(active_request).await {
                 Ok(response) => {
                     let status = response.status();
                     let retryable = status.as_u16() == 429 || status.is_server_error();
@@ -188,6 +202,16 @@ impl RequestClient {
                     break response;
                 }
                 Err(err) => {
+                    if request.options.own_connection
+                        && cloneable
+                        && err.is_connect()
+                        && !err.is_timeout()
+                    {
+                        request.options.own_connection = false;
+                        active_request = cloned_backup.as_ref().unwrap().try_clone().unwrap();
+                        continue;
+                    }
+
                     if retries < max_retries {
                         retries += 1;
 
@@ -247,10 +271,7 @@ impl RequestClient {
         &self,
         request: impl Into<HttpRequest>,
     ) -> Result<T, RequestError> {
-        let res = self.send(request).await?;
-        let status = res.status();
-        let url = res.url().to_string();
-        let bytes = res.bytes().await?;
+        let (status, _, url, bytes) = self.send_and_read(request.into()).await?;
 
         if !status.is_success() {
             return Err(RequestError::HttpStatus {
@@ -267,6 +288,50 @@ impl RequestClient {
             status: status.as_u16(),
             snippet: body_snippet(&bytes),
         })
+    }
+
+    /// [`Self::send`] stops retrying once the headers land so a body cut off
+    /// after that is retried here. Only idempotent requests are, as the server
+    /// has already acted on the cut-off one
+    pub(crate) async fn send_and_read(
+        &self,
+        mut request: HttpRequest,
+    ) -> Result<(StatusCode, HeaderMap, String, Bytes), RequestError> {
+        let mut attempt = 1;
+        loop {
+            let next = if attempt < MAX_BODY_ATTEMPTS
+                && request.options.max_retries > 0
+                && request.request.method().is_idempotent()
+            {
+                request.request.try_clone().map(|retry| HttpRequest {
+                    request: retry,
+                    options: request.options.clone(),
+                })
+            } else {
+                None
+            };
+
+            let res = self.send(request).await?;
+            let status = res.status();
+            let headers = res.headers().clone();
+            let url = res.url().to_string();
+            match res.bytes().await {
+                Ok(bytes) => return Ok((status, headers, url, bytes)),
+                Err(_) if !status.is_success() => {
+                    return Ok((status, headers, url, Bytes::new()));
+                }
+                Err(err) => {
+                    let Some(next) = next else {
+                        return Err(err.into());
+                    };
+                    tracing::warn!(attempt, %url, "response body cut off, retrying: {err}");
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
+                        .await;
+                    request = next;
+                    attempt += 1;
+                }
+            }
+        }
     }
 
     #[tracing::instrument(level = "debug", skip(self, body, extra_headers), fields(method = %method, %url))]

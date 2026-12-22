@@ -1,23 +1,27 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use oneclient_cluster::naming::{is_allowed_name_char, validate_modpack_instance_name};
-use oneclient_cluster::{Cluster, ClusterKind, ClusterUpdate, CreateClusterOptions};
+use oneclient_cluster::{Cluster, ClusterKind, ClusterUpdate, CreateClusterOptions, DirTarget};
 use oneclient_common::domain::{GameLoader, ProviderId};
 use oneclient_common::patch::Patch;
-use oneclient_content::{ContentCtx, ContentError};
 use oneclient_content::modpacks::{self, ModpackInstallReport, ModpackManifest, ModpackRelease};
-use oneclient_content::packages::store::artifact_absolute_path;
+use oneclient_content::packages::store::{DownloadMeta, artifact_absolute_path};
 use oneclient_content::packages::{
-    PackageStore, ProjectDetail, fetch_modpack_explanation, load_bad_modpacks,
+    PackageStore, ProjectDetail, ResolvedAlternative, fetch_modpack_explanation, load_bad_modpacks,
 };
+use oneclient_content::{ContentCtx, ContentError};
 use oneclient_db::dao::artifact::get_artifact_by_hash;
+use oneclient_db::dao::cluster_bundle as bundle_dao;
+use oneclient_db::models::OverrideType;
 use oneclient_events::GroupedProgressSession;
 
 use super::share::{
     SharedCluster, install_shared_instance, planned_bundle_content, resolve_base_modpack,
     shared_options,
 };
+use super::{can_migrate_manually, loader_version_offered};
 use crate::LauncherResult;
 use crate::images::DEFAULT_IMAGE_EDGE;
 use crate::state::LauncherState;
@@ -49,7 +53,18 @@ pub struct PreparedModpack {
     pub manifest: ModpackManifest,
     pub instance_name: String,
     pub flagged: Option<FlaggedModpack>,
+    pub unlisted: Vec<modpacks::UnlistedMod>,
+    pub mods_unchecked: bool,
+    pub mods_unconfirmed: usize,
     pub share: Option<SharedCluster>,
+    pub choices: PackChoices,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PackChoices {
+    pub skipped: HashSet<String>,
+    pub alternatives: Vec<ResolvedAlternative>,
+    pub bundles: Option<Vec<String>>,
 }
 
 impl PreparedModpack {
@@ -89,8 +104,10 @@ pub async fn prepare_modpack(
             project_id,
             version_id,
         } => {
-            PackageStore::resolve_or_download(*provider, project_id, version_id, progress, &content)
-                .await?
+            PackageStore::resolve_or_download(
+                *provider, project_id, version_id, None, progress, &content,
+            )
+            .await?
         }
     };
     let archive_path = artifact_absolute_path(&artifact.path)?;
@@ -110,6 +127,10 @@ pub async fn prepare_modpack(
         ModpackSource::Provider { .. } => None,
     };
     let Some(share) = share else {
+        let unlisted = match source {
+            ModpackSource::File(_) => unlisted_mods(&archive_path, &manifest, &content).await,
+            ModpackSource::Provider { .. } => Some(modpacks::UnlistedReport::default()),
+        };
         return Ok(PreparedModpack {
             source: source.clone(),
             artifact_hash: artifact.hash,
@@ -117,13 +138,18 @@ pub async fn prepare_modpack(
             instance_name: unique_name(&instance_name(&manifest.name), &taken),
             manifest,
             flagged,
+            mods_unchecked: unlisted.is_none(),
+            mods_unconfirmed: unlisted.as_ref().map_or(0, |report| report.unconfirmed),
+            unlisted: unlisted.map(|report| report.unlisted).unwrap_or_default(),
             share: None,
+            choices: PackChoices::default(),
         });
     };
 
     let instance_name = unique_name(&instance_name(&share.name), &taken);
     let extras = modpacks::read_share_extras(&archive_path, &share).await?;
     let bundled = planned_bundle_content(state, &share).await;
+    let unlisted = share_unlisted(&archive_path, &manifest, Some(&share), &content).await;
     let mut shared = SharedCluster {
         archive_path: archive_path.clone(),
         manifest: manifest.clone(),
@@ -132,6 +158,7 @@ pub async fn prepare_modpack(
         bundled,
         notices: Vec::new(),
         substituted: false,
+        mods_checked: unlisted.is_some(),
     };
     let (artifact_hash, archive_path, manifest, flagged) = match shared.share.modpack.clone() {
         Some(pack) => {
@@ -162,9 +189,50 @@ pub async fn prepare_modpack(
         archive_path,
         manifest,
         flagged,
+        mods_unchecked: unlisted.is_none(),
+        mods_unconfirmed: unlisted.as_ref().map_or(0, |report| report.unconfirmed),
+        unlisted: unlisted.map(|report| report.unlisted).unwrap_or_default(),
         instance_name,
         share: Some(shared),
+        choices: PackChoices::default(),
     })
+}
+
+/// The pack's mods and the share's own downloads from trusted hosts, `None`
+/// when they could not be checked
+pub(crate) async fn share_unlisted(
+    archive_path: &std::path::Path,
+    manifest: &ModpackManifest,
+    share: Option<&modpacks::ClusterShare>,
+    content: &ContentCtx,
+) -> Option<modpacks::UnlistedReport> {
+    let mut checked = manifest.clone();
+    checked.contents.loose.extend(
+        share
+            .iter()
+            .flat_map(|share| &share.downloads)
+            .filter(|download| modpacks::trusted_download(&download.url))
+            .map(|download| modpacks::LooseFile {
+                path: download.path.clone(),
+                url: download.url.clone(),
+                sha1: download.sha1.clone(),
+                size: download.size,
+            }),
+    );
+    unlisted_mods(archive_path, &checked, content).await
+}
+
+async fn unlisted_mods(
+    archive_path: &std::path::Path,
+    manifest: &ModpackManifest,
+    content: &ContentCtx,
+) -> Option<modpacks::UnlistedReport> {
+    modpacks::find_unlisted_mods(archive_path, manifest, content)
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(error = %err, "could not check whether the modpack's mods are published");
+        })
+        .ok()
 }
 
 async fn screen_modpack(
@@ -256,6 +324,16 @@ pub async fn create_modpack_instance(
     if prepared
         .share
         .as_ref()
+        .is_some_and(|shared| shared.share.dedicated_dir && !cluster.uses_dedicated_dir())
+    {
+        state
+            .clusters
+            .set_dir_target(cluster.id, &DirTarget::Dedicated, false)
+            .await?;
+    }
+    if prepared
+        .share
+        .as_ref()
         .is_some_and(|shared| shared.share.modpack.is_none())
     {
         return Ok(cluster);
@@ -294,8 +372,19 @@ pub async fn install_modpack_instance(
     }
 
     let content = state.services.content();
+    for package_id in &prepared.choices.skipped {
+        bundle_dao::save_override(
+            &content.db,
+            cluster_id,
+            modpacks::MODPACK_BUNDLE_NAME,
+            package_id,
+            OverrideType::Removed,
+        )
+        .await?;
+    }
     let report = modpacks::install_modpack(
         &prepared.archive_path,
+        Some(&prepared.artifact_hash),
         &prepared.manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,
@@ -349,6 +438,7 @@ pub async fn update_modpack_cluster(
         current.provider,
         &current.project_id,
         version_id,
+        Some(&DownloadMeta::new(&cluster.mc_version, cluster.mc_loader)),
         progress,
         &content,
     )
@@ -356,7 +446,9 @@ pub async fn update_modpack_cluster(
     let archive_path = artifact_absolute_path(&artifact.path)?;
     let manifest = modpacks::read_modpack(&archive_path, &content).await?;
 
-    if manifest.mc_version != cluster.mc_version || manifest.loader != cluster.mc_loader {
+    if manifest.mc_version != cluster.mc_version
+        || !can_migrate_manually(manifest.loader, cluster.mc_loader)
+    {
         return Err(ContentError::InvalidData {
             reason: format!(
                 "This version needs Minecraft {} with {}. Install it as a new instance instead.",
@@ -368,6 +460,7 @@ pub async fn update_modpack_cluster(
 
     let report = modpacks::install_modpack(
         &archive_path,
+        Some(&artifact.hash),
         &manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,
@@ -376,14 +469,23 @@ pub async fn update_modpack_cluster(
     )
     .await?;
 
-    let keeps_newer_loader = match (&manifest.loader_version, &cluster.mc_loader_version) {
+    let offered_version = match &manifest.loader_version {
+        Some(version)
+            if loader_version_offered(state, &cluster.mc_version, cluster.mc_loader, version)
+                .await =>
+        {
+            Some(version.clone())
+        }
+        _ => None,
+    };
+    let keeps_newer_loader = match (&offered_version, &cluster.mc_loader_version) {
         (Some(version), Some(current)) => {
             modpacks::is_newer_version(current, version)
                 && super::modpack_import::has_imported_packs(&cluster).await
         }
         _ => false,
     };
-    let loader_version = match &manifest.loader_version {
+    let loader_version = match &offered_version {
         Some(version)
             if cluster.mc_loader_version.as_ref() != Some(version) && !keeps_newer_loader =>
         {
@@ -419,6 +521,7 @@ pub async fn repair_modpack_cluster(
 
     let report = modpacks::install_modpack(
         &archive_path,
+        cluster.linked_modpack_hash.as_deref(),
         &manifest,
         cluster_id,
         modpacks::MODPACK_BUNDLE_NAME,
@@ -684,9 +787,9 @@ mod tests {
         );
         assert_eq!(
             instance_name("All the Mods 10: To the Sky"),
-            "All the Mods 10 To the Sky"
+            "All the Mods 10: To the Sky"
         );
-        assert_eq!(instance_name("Better MC [FORGE]"), "Better MC FORGE");
+        assert_eq!(instance_name("Better MC [FORGE]"), "Better MC [FORGE]");
         assert_eq!(instance_name("✨✨✨"), FALLBACK_NAME);
         assert_eq!(instance_name(""), FALLBACK_NAME);
     }

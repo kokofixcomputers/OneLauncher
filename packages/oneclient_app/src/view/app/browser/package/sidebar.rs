@@ -5,9 +5,10 @@ use oneclient_content::packages::types::{ProjectDetail, ProjectMember, VersionSu
 
 use crate::components::{Button, Icon, IconType};
 use crate::i18n::{t, tf};
-use crate::utils::shorten;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
+use crate::utils::{shorten, version_sort_key};
+use oneclient_common::version::parse_mc_version;
 
 const BUTTON_NAME_CHARS: usize = 22;
 
@@ -49,7 +50,7 @@ pub(super) fn sidebar(
             rect()
                 .vertical()
                 .width(Size::fill())
-                .corner_radius(CornerRadius::new_all(12.))
+                .corner_radius(rounded(12.))
                 .overflow(Overflow::Clip)
                 .background(colors::page_elevated())
                 .border(border_all_color(1., colors::component_border()))
@@ -68,7 +69,7 @@ pub(super) fn sidebar(
                         .child(
                             label()
                                 .text(project.name.clone())
-                                .font_size(18.)
+                                .font_size(text_size(18.))
                                 .font_weight(FontWeight::BOLD)
                                 .max_lines(2)
                                 .color(colors::fg_primary()),
@@ -86,7 +87,7 @@ pub(super) fn sidebar(
                             el.child(
                                 label()
                                     .text(project.summary.clone())
-                                    .font_size(12.)
+                                    .font_size(text_size(12.))
                                     .max_lines(4)
                                     .color(colors::fg_secondary()),
                             )
@@ -107,7 +108,7 @@ pub(super) fn sidebar(
                                             "oneclient.browser.package.sidebar.downloads",
                                             &[&abbreviate_number(project.downloads)],
                                         ))
-                                        .font_size(11.)
+                                        .font_size(text_size(11.))
                                         .color(colors::fg_secondary()),
                                 ),
                         ),
@@ -158,12 +159,20 @@ pub(super) fn sidebar(
                 .into_element(),
         })
         .maybe_child(import_prompt.map(|mut prompt| {
+            let loading = *prompt.read();
             Button::new()
                 .secondary()
                 .width(Size::fill())
-                .enabled(!installing && !waiting)
+                .enabled(!installing && !waiting && !loading)
                 .on_press(move |_| prompt.set(true))
-                .child(Icon::new(IconType::Plus).size(14.))
+                .child(
+                    Icon::new(if loading {
+                        IconType::Loading02
+                    } else {
+                        IconType::Plus
+                    })
+                    .size(14.),
+                )
                 .text(t("oneclient.browser.package.sidebar.add_to_instance"))
                 .into_element()
         }))
@@ -205,7 +214,7 @@ impl Component for ProviderTag {
             .child(
                 label()
                     .text(self.text.clone())
-                    .font_size(11.)
+                    .font_size(text_size(11.))
                     .color(if interactive {
                         colors::code_info()
                     } else {
@@ -217,7 +226,7 @@ impl Component for ProviderTag {
                 el.a11y_id(a11y_id)
                     .a11y_focusable(true)
                     .a11y_role(AccessibilityRole::Link)
-                    .corner_radius(CornerRadius::new_all(6.))
+                    .corner_radius(rounded(6.))
                     .maybe(focused, |el| {
                         el.border(border_all_color(1., colors::brand()))
                     })
@@ -238,13 +247,13 @@ fn card_spaced(title: &str, rows: Vec<Element>, spacing: f32) -> impl IntoElemen
         .width(Size::fill())
         .spacing(spacing)
         .padding(Gaps::new_all(16.))
-        .corner_radius(CornerRadius::new_all(12.))
+        .corner_radius(rounded(12.))
         .background(colors::page_elevated())
         .border(border_all_color(1., colors::component_border()))
         .child(
             label()
                 .text(title.to_string())
-                .font_size(13.)
+                .font_size(text_size(13.))
                 .font_weight(FontWeight::BOLD)
                 .color(colors::fg_primary()),
         )
@@ -308,7 +317,7 @@ impl Component for AuthorRow {
             .width(Size::fill())
             .cross_align(Alignment::Center)
             .spacing(8.)
-            .corner_radius(CornerRadius::new_all(6.))
+            .corner_radius(rounded(6.))
             .padding(Gaps::new_all(4.))
             .maybe(interactive, |el| {
                 let url = url.clone().unwrap_or_default();
@@ -329,7 +338,7 @@ impl Component for AuthorRow {
                     .child(
                         label()
                             .text(self.name.clone())
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .max_lines(1)
                             .color(colors::fg_primary()),
                     )
@@ -337,7 +346,7 @@ impl Component for AuthorRow {
                         el.child(
                             label()
                                 .text(self.role.clone())
-                                .font_size(10.)
+                                .font_size(text_size(10.))
                                 .max_lines(1)
                                 .color(colors::fg_secondary()),
                         )
@@ -351,7 +360,7 @@ fn details_card(project: &ProjectDetail) -> impl IntoElement {
     if !project.game_versions.is_empty() {
         rows.push(pill_detail(
             t("oneclient.browser.package.sidebar.versions"),
-            &project.game_versions,
+            &newest_releases_first(&project.game_versions),
         ));
     }
     if !project.loaders.is_empty() {
@@ -381,6 +390,25 @@ fn details_card(project: &ProjectDetail) -> impl IntoElement {
     card(t("oneclient.browser.package.sidebar.details"), rows)
 }
 
+fn newest_releases_first(versions: &[String]) -> Vec<String> {
+    let releases: Vec<String> = versions
+        .iter()
+        .filter(|v| {
+            v.split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                && parse_mc_version(v).is_some()
+        })
+        .cloned()
+        .collect();
+    let mut shown = if releases.is_empty() {
+        versions.to_vec()
+    } else {
+        releases
+    };
+    shown.sort_by_key(|v| std::cmp::Reverse(version_sort_key(v)));
+    shown
+}
+
 fn detail_row(icon: IconType, key: &str, value: &str) -> Element {
     rect()
         .horizontal()
@@ -396,7 +424,7 @@ fn detail_row(icon: IconType, key: &str, value: &str) -> Element {
                 .child(
                     label()
                         .text(key.to_string())
-                        .font_size(12.)
+                        .font_size(text_size(12.))
                         .color(colors::fg_secondary()),
                 ),
         )
@@ -407,7 +435,7 @@ fn detail_row(icon: IconType, key: &str, value: &str) -> Element {
                 .child(
                     label()
                         .text(value.to_string())
-                        .font_size(12.)
+                        .font_size(text_size(12.))
                         .max_lines(3)
                         .width(Size::fill())
                         .color(colors::fg_primary()),
@@ -454,7 +482,7 @@ impl Component for LinkRow {
             .width(Size::fill())
             .cross_align(Alignment::Center)
             .spacing(8.)
-            .corner_radius(CornerRadius::new_all(6.))
+            .corner_radius(rounded(6.))
             .padding(Gaps::new_symmetric(2., 4.))
             .a11y_id(a11y_id)
             .a11y_focusable(true)
@@ -472,8 +500,50 @@ impl Component for LinkRow {
             .child(
                 label()
                     .text(self.label_text.clone())
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .color(colors::code_info()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newest_releases_first;
+
+    #[test]
+    fn versions_show_newest_releases_first() {
+        let versions: Vec<String> = [
+            "1.14",
+            "1.14-pre1",
+            "1.20.5-pre1",
+            "1.21.11",
+            "1.21.11-rc1",
+            "26.3",
+            "26.4-snapshot-5",
+            "26w14a",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            newest_releases_first(&versions),
+            ["26.3", "1.21.11", "1.14"]
+        );
+    }
+
+    #[test]
+    fn unsorted_versions_are_sorted_newest_first() {
+        let versions: Vec<String> = ["26.3", "1.14", "1.21.11", "1.8.9", "26.1.2"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            newest_releases_first(&versions),
+            ["26.3", "26.1.2", "1.21.11", "1.14", "1.8.9"]
+        );
+    }
+
+    #[test]
+    fn snapshot_only_projects_keep_their_versions() {
+        let versions: Vec<String> = ["26w13a", "26w14a"].map(String::from).to_vec();
+        assert_eq!(newest_releases_first(&versions), ["26w13a", "26w14a"]);
     }
 }

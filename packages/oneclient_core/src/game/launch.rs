@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use interfrost::api::minecraft::ArgumentType;
@@ -23,12 +23,14 @@ use crate::game::{DirBusy, GameError};
 use crate::settings::GameSettingsProfile;
 use crate::state::{LauncherServices, LauncherState};
 use oneclient_auth::MinecraftAccount;
+use oneclient_common::domain::GameLoader;
 use oneclient_common::paths;
+use oneclient_content::bundles::BUNDLE_APPLY_BUDGET;
 use oneclient_discord::Presence;
 use oneclient_events::{CrashModIssue, CrashRemedy, GroupedProgressSession, LaunchStage};
 use oneclient_mc::{
-    self as arguments, download_minecraft, download_version_info, game_files_missing,
-    get_loader_version, resolve_minecraft_version,
+    self as arguments, copy_legacy_resources, download_minecraft, download_version_info,
+    game_files_missing, get_loader_version, resolve_minecraft_version,
 };
 
 pub fn is_running(state: &LauncherState, cluster_id: i64) -> bool {
@@ -48,6 +50,18 @@ pub async fn launch_cluster(
     account: &MinecraftAccount,
     search_for_java: bool,
 ) -> LauncherResult<LaunchedGame> {
+    launch_cluster_with(state, cluster_id, account, search_for_java, None, None).await
+}
+
+#[tracing::instrument(skip(state, account))]
+pub async fn launch_cluster_with(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    account: &MinecraftAccount,
+    search_for_java: bool,
+    extra_jvm_arg: Option<&str>,
+    bundle_budget: Option<Duration>,
+) -> LauncherResult<LaunchedGame> {
     tracing::info!(cluster_id, search_for_java, "launching cluster");
 
     // Parallel clusters or not a cluster runs only once a second game would
@@ -60,7 +74,15 @@ pub async fn launch_cluster(
         return Err(GameError::AlreadyRunning(cluster_id).into());
     }
 
-    let result = start(state, cluster_id, account, search_for_java).await;
+    let result = start(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        extra_jvm_arg,
+        bundle_budget,
+    )
+    .await;
 
     if result.is_err() {
         state.games.remove(cluster_id);
@@ -73,11 +95,118 @@ pub async fn launch_cluster(
     result
 }
 
+pub struct RepairText {
+    pub started_title: fn() -> String,
+    pub started_body: fn() -> String,
+    pub complete_title: fn() -> String,
+    pub failed: fn(&str, &str) -> String,
+}
+
+impl RepairText {
+    pub const ENGLISH: Self = Self {
+        started_title: || "Repairing installation".to_string(),
+        started_body: || {
+            "Some game files are missing. Checking and re-downloading them.".to_string()
+        },
+        complete_title: || "Repair complete".to_string(),
+        failed: |original, repair| format!("{original} (repair also failed: {repair})"),
+    };
+}
+
+/// Only ever one retry if the game still will not start after a full rehash and
+/// repair the problem is not missing files
+pub async fn launch_cluster_or_repair(
+    state: &Arc<LauncherState>,
+    cluster_id: i64,
+    account: &MinecraftAccount,
+    search_for_java: bool,
+    extra_jvm_arg: Option<&str>,
+    bundle_budget: Option<Duration>,
+    text: &RepairText,
+) -> anyhow::Result<LaunchedGame> {
+    let original = match launch_cluster_with(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        extra_jvm_arg,
+        bundle_budget,
+    )
+    .await
+    {
+        // A missing file is the one failure the launcher can fix itself and a
+        // path inside our metadata folder gives the user nothing to act on
+        Err(err) if err.indicates_missing_files() => err,
+        other => return Ok(other?),
+    };
+
+    let events = &state.services.events;
+    tracing::warn!(
+        cluster_id,
+        "launch failed on a missing file; repairing: {original:#}"
+    );
+    events
+        .notify((text.started_title)())
+        .body((text.started_body)())
+        .send();
+    // The repair is still this launch, so it shows as one and the launch
+    // button and anything following the stages keep waiting
+    state.games.set_stage(cluster_id, LaunchStage::Downloading);
+    events.game_stage(cluster_id, LaunchStage::Downloading);
+
+    let report = match crate::verify_cluster_files(state, cluster_id).await {
+        Ok(report) => report,
+        Err(repair_err) => {
+            state.games.remove(cluster_id);
+            events.game_stage(cluster_id, LaunchStage::Exited);
+            tracing::error!(cluster_id, "repair failed: {repair_err:#}");
+            // Lead with the original failure the repair failure explains why
+            // it was not fixed
+            anyhow::bail!((text.failed)(
+                &format!("{original:#}"),
+                &format!("{repair_err:#}")
+            ));
+        }
+    };
+
+    events
+        .notify((text.complete_title)())
+        .body(report.summary())
+        .send();
+
+    // Quietly, the retry announces `Checking` itself and refuses a cluster
+    // that still looks active
+    state.games.remove(cluster_id);
+    launch_cluster_with(
+        state,
+        cluster_id,
+        account,
+        search_for_java,
+        extra_jvm_arg,
+        None,
+    )
+    .await
+    .inspect_err(|err| {
+        tracing::error!(cluster_id, "launch failed again after repair: {err:#}");
+    })
+    .map_err(Into::into)
+}
+
+fn jvm_args_with(profile_args: Option<&str>, extra: Option<&str>) -> String {
+    match (profile_args.unwrap_or_default(), extra) {
+        ("", Some(extra)) => extra.to_string(),
+        (args, Some(extra)) => format!("{args} {extra}"),
+        (args, None) => args.to_string(),
+    }
+}
+
 async fn start(
     state: &Arc<LauncherState>,
     cluster_id: i64,
     account: &MinecraftAccount,
     search_for_java: bool,
+    extra_jvm_arg: Option<&str>,
+    bundle_budget: Option<Duration>,
 ) -> LauncherResult<LaunchedGame> {
     let events = state.services.events.clone();
     let stage = |s: LaunchStage| {
@@ -104,6 +233,9 @@ async fn start(
     if crate::clusters::is_resetting(cluster_id) {
         return Err(GameError::Resetting.into());
     }
+    if crate::bisect::is_switching(cluster_id) {
+        return Err(GameError::Diagnosing.into());
+    }
     match crate::clusters::reset_unfinished(state, cluster_id).await {
         Ok(true) => return Err(GameError::ResetUnfinished.into()),
         Ok(false) => {}
@@ -114,6 +246,9 @@ async fn start(
     }
 
     let existing = state.clusters.get(cluster_id).await?;
+    if let Some(group) = existing.missing_shared_group() {
+        return Err(GameError::SharedFolderMissing(group).into());
+    }
 
     let game_dir = existing.game_dir()?;
     let dedicated = existing.uses_dedicated_dir();
@@ -164,6 +299,9 @@ async fn start(
         )
         .await
     {
+        if err.is_cancelled() {
+            return Err(err);
+        }
         tracing::warn!(cluster_id, error = %err, "failed to apply bundle java override");
     }
 
@@ -195,6 +333,7 @@ async fn start(
             state.bundles.as_ref(),
             Some(&progress),
             &state.services.content(),
+            Some(Instant::now() + bundle_budget.unwrap_or(BUNDLE_APPLY_BUDGET)),
         )
         .await
     {
@@ -270,26 +409,52 @@ async fn start(
         state.games.set_natives(cluster_id, dir);
     }
 
-    let java = if let Some(runtime) = state
+    let native_ok = crate::game::natives::native_java_ok(&version_info);
+    let required_major =
+        crate::clusters::java_override::effective_java_major(state, &cluster, &version_info).await;
+    let pinned = state
         .java
         .runtime_for_profile(profile.java_path.as_deref())
-        .await?
-    {
-        runtime
-    } else {
-        let major = version_info
-            .java_version
-            .as_ref()
-            .map(|v| v.major_version)
-            .ok_or(GameError::MissingJavaVersion)?;
+        .await?;
+    let java = match pinned {
+        Some(runtime) if !oneclient_java::wrong_arch_for_game(&runtime.os_arch, native_ok) => {
+            state
+                .java
+                .replace_below_floor(runtime, Some(&progress))
+                .await
+        }
+        pinned => {
+            let major = match &pinned {
+                Some(runtime) => {
+                    tracing::info!(
+                        cluster_id,
+                        path = %runtime.absolute_path,
+                        os_arch = %runtime.os_arch,
+                        native_ok,
+                        "pinned Java has the wrong architecture for this version"
+                    );
+                    runtime.major
+                }
+                None => required_major.ok_or(GameError::MissingJavaVersion)?,
+            };
 
-        state
-            .java
-            .prepare(major, search_for_java, false, None)
-            .await?
+            state
+                .java
+                .prepare(major, native_ok, search_for_java, false, None)
+                .await?
+        }
     };
+    let java = state
+        .java
+        .check_legacy_macos(java, required_major, native_ok, search_for_java)
+        .await?;
 
-    match game_files_missing(&version_info, &java.os_arch, updated) {
+    // Stats every library and the asset tree, the same work `plan_downloads`
+    // already keeps off the runtime threads. `block_in_place` because
+    // `VersionInfo` is not `Clone` and the sweep only reads it
+    let missing =
+        tokio::task::block_in_place(|| game_files_missing(&version_info, &java.os_arch, updated));
+    match missing {
         Ok(true) => {
             tracing::info!(cluster_id, "missing game files; repairing");
             let _ = state
@@ -345,14 +510,44 @@ async fn start(
     let mods_in_cluster =
         crate::game::uses_cluster_mods_folder(cluster.mc_loader, loader_version_id, &custom_args);
 
-    if let Err(err) =
-        crate::game::materialize_content(&state.services, &cluster, &cwd, mods_in_cluster).await
+    match crate::game::materialize_content(
+        &state.services,
+        &state.bundles,
+        &cluster,
+        &cwd,
+        mods_in_cluster,
+        profile.copy_mod_files.unwrap_or(false),
+    )
+    .await
     {
-        tracing::warn!(cluster_id, error = %err, "failed to materialize cluster content");
+        Ok(()) => {}
+        Err(
+            err @ crate::LauncherError::GameError(
+                GameError::ModCopyFailed(_) | GameError::ModLinkFailed(_),
+            ),
+        ) => {
+            return Err(err);
+        }
+        Err(err) => {
+            tracing::warn!(cluster_id, error = %err, "failed to materialize cluster content");
+        }
     }
 
     if !dedicated {
         crate::game::link_cluster_logs(&cluster, &cwd).await;
+    }
+
+    if matches!(cluster.mc_loader, GameLoader::Fabric | GameLoader::Ornithe) {
+        crate::game::fabric::drop_stale_remapped_jars(
+            &cwd,
+            &cluster.mc_version,
+            version_info.libraries.iter().map(|lib| lib.name.as_str()),
+        )
+        .await;
+    }
+
+    if let Err(err) = copy_legacy_resources(&version_info, &cwd).await {
+        tracing::warn!(cluster_id, error = %err, "failed to copy legacy resources into the game dir");
     }
 
     let client_jar = paths::versions_dir()?
@@ -365,38 +560,7 @@ async fn start(
 
     let arg_map = version_info.arguments.clone().unwrap_or_default();
 
-    let classpaths = arguments::classpaths(
-        &libraries,
-        &version_info.libraries,
-        &client_jar,
-        &java.os_arch,
-        updated,
-    )?;
-
-    let mut jvm_args = arguments::java_arguments(
-        arg_map.get(&ArgumentType::Jvm).map(Vec::as_slice),
-        &natives,
-        &libraries,
-        &classpaths,
-        &version_name,
-        profile
-            .mem_max
-            .unwrap_or_else(oneclient_common::default_mem_max),
-        profile.launch_args.clone().unwrap_or_default(),
-        &java.os_arch,
-        java.major,
-    )?;
-
-    let mods_dir = paths::cluster_mods_dir(&cluster.folder_name)?;
-    if let Some(arg) = crate::game::mods_folder_argument(
-        cluster.mc_loader,
-        loader_version_id,
-        &custom_args,
-        &mods_dir,
-    ) {
-        tracing::debug!(cluster_id, mods_dir = %mods_dir.display(), "redirecting fabric mods folder");
-        jvm_args.push(arg);
-    }
+    oneclient_cluster::logs::censor_username(&account.username);
 
     let mut mc_args = arguments::minecraft_arguments(
         arg_map.get(&ArgumentType::Game).map(Vec::as_slice),
@@ -418,6 +582,61 @@ async fn start(
         profile.game_args.as_deref(),
     );
 
+    let mut classpaths = arguments::classpaths(
+        &libraries,
+        &version_info.libraries,
+        &client_jar,
+        &java.os_arch,
+        updated,
+    )?;
+    let main_class = arguments::legacy_main_class(
+        &version_info.main_class,
+        &version_info.assets,
+        &mc_args,
+        &mut classpaths,
+    )
+    .await?;
+
+    let mut jvm_args = arguments::java_arguments(
+        arg_map.get(&ArgumentType::Jvm).map(Vec::as_slice),
+        &natives,
+        &libraries,
+        &classpaths,
+        &version_name,
+        profile
+            .mem_max
+            .unwrap_or_else(oneclient_common::default_mem_max),
+        jvm_args_with(profile.launch_args.as_deref(), extra_jvm_arg),
+        &java.os_arch,
+        java.major,
+    )?;
+
+    let mods_dir = paths::cluster_mods_dir(&cluster.folder_name)?;
+    if let Some(arg) = crate::game::mods_folder_argument(
+        cluster.mc_loader,
+        loader_version_id,
+        &custom_args,
+        &mods_dir,
+    ) {
+        tracing::debug!(cluster_id, mods_dir = %mods_dir.display(), "redirecting fabric mods folder");
+        jvm_args.push(arg);
+    }
+
+    jvm_args.push("-Doneclient.discordDetect=net.minecraft.client.main.Main".to_owned());
+    #[cfg(target_os = "linux")]
+    jvm_args.extend(wayland_only_jvm_args(
+        std::env::var_os("DISPLAY"),
+        std::env::var_os("WAYLAND_DISPLAY"),
+    ));
+
+    let crash_dir = cluster.dir()?.join("crash-reports");
+    polyio::create_dir_all(&crash_dir).await.ok();
+    let error_file = crash_dir.join("hs_err_pid").display().to_string();
+    jvm_args.insert(
+        0,
+        format!("-XX:ErrorFile={}%p.log", error_file.replace('%', "%%")),
+    );
+
     drop(launch_slot);
 
     if let Some(reason) = run_hook(profile.hook_pre.as_deref(), &cwd).await {
@@ -436,28 +655,59 @@ async fn start(
         cwd = %cwd.display(),
         "spawning minecraft process"
     );
-    tracing::debug!(cluster_id, ?jvm_args, main_class = %version_info.main_class, "jvm arguments");
+    tracing::debug!(cluster_id, ?jvm_args, %main_class, "jvm arguments");
 
-    let (mut command, wrapper) = base_command(&profile, &java.absolute_path);
+    let java_exe = oneclient_java::legacy_gl_executable(Path::new(&java.absolute_path)).await;
+    let (mut command, wrapper) = base_command(&profile, &java_exe.to_string_lossy());
 
-    if let Some(gpu) = profile.gpu() {
+    if let Some(gpu) = profile.gpu().or(crate::game::gpu::DEFAULT) {
         crate::game::gpu::select(&mut command, &java.absolute_path, gpu).await;
     }
 
     apply_env(&mut command, &profile);
 
+    if let Some(token) = oneclient_polyplus::api::launch_token(account).await {
+        command
+            .env("POLYPLUS_TOKEN", token)
+            .env("POLYPLUS_TOKEN_PROFILE", account.id.to_string());
+    }
+
     command
         .args(jvm_args)
-        .arg(&version_info.main_class)
+        .arg(main_class)
         .args(mc_args)
         .current_dir(&cwd);
 
+    // The folder name under metadata/java names the exact build we installed
+    let java_name = paths::java_dir()
+        .ok()
+        .and_then(|dir| {
+            Path::new(&java.absolute_path)
+                .strip_prefix(dir)
+                .ok()?
+                .components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| format!("{} {}", java.vendor, java.version));
+    let loader = match loader_version_id {
+        Some(id) => format!("{} {id}", cluster.mc_loader),
+        None => cluster.mc_loader.to_string(),
+    };
     let header = format!(
-        "OneClient {} · {} · {version_name} · Java {}\n\n{}\n\n",
+        "OneClient {} ({})\nOS: {} {}\nGame Version: {}\nGame Loader: {loader}\nJava: {} ({java_name})\nPWD: {}\nCommand: {}\n\n",
         env!("CARGO_PKG_VERSION"),
-        cluster.name,
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        sysinfo::System::kernel_long_version(),
+        std::env::consts::ARCH,
+        cluster.mc_version,
         java.major,
-        command_line(command.as_std(), &version_info.main_class),
+        shell_quote(&cwd.to_string_lossy()),
+        command_line(command.as_std()),
     );
 
     let log_path = oneclient_cluster::logs::cluster_output_log(&cluster)?;
@@ -471,6 +721,9 @@ async fn start(
     // so stdout and stderr interleave instead of overwriting
     let handles = match tokio::fs::File::create(&log_path).await {
         Ok(mut out) => {
+            if let Err(err) = polyio::set_owner_only(&log_path) {
+                tracing::warn!(cluster_id, error = %err, "failed to restrict the game log permissions");
+            }
             if let Err(err) = out.write_all(header.as_bytes()).await {
                 tracing::warn!(cluster_id, error = %err, "failed to write the launch header");
             }
@@ -502,6 +755,9 @@ async fn start(
 
     stage(LaunchStage::Running);
     state.games.set_pid(cluster_id, pid);
+    if let Err(err) = crate::clusters::set_last_account(state, cluster_id, account.id).await {
+        tracing::warn!(cluster_id, error = %err, "could not remember the account played with");
+    }
     state.discord.set_presence(Presence::Playing {
         cluster: cluster.name.clone(),
         mc_version: cluster.mc_version.clone(),
@@ -642,18 +898,18 @@ fn counts_as_crash(outcome: &Exit, diagnosis: Option<&CrashDiagnosis>, reported:
 ///
 /// Short on purpose: someone reaching for the launcher's stop button usually
 /// has a game that is already stuck, and should not wait long to find out
-const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(7);
+pub(crate) const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(7);
 
 /// Asks the game to close before killing it
 ///
-/// `start_kill` is SIGKILL, so the game gets no chance to save. A terminate
-/// runs its shutdown hooks, and the kill is only the fallback for a game that
-/// will not go.
+/// `start_kill` is SIGKILL, so the game gets no chance to save. A close
+/// request lets it save and exit, and the kill is only the fallback for a game
+/// that will not go.
 async fn stop_child(
     child: &mut tokio::process::Child,
 ) -> std::io::Result<std::process::ExitStatus> {
     if let Some(pid) = child.id()
-        && crate::game::kill_process(pid)
+        && crate::game::request_close(pid)
     {
         match tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, child.wait()).await {
             Ok(status) => return status,
@@ -699,6 +955,19 @@ pub(crate) async fn finalize_session(
     let cluster_id = cluster.id;
     let played = (end.ended_at - end.started_at).to_std().unwrap_or_default();
 
+    let outcome = match &end.outcome {
+        Exit::Observed { display, .. } => display.as_str(),
+        Exit::Failed(err) => err.as_str(),
+        Exit::Inferred => "exit code unavailable",
+        Exit::Killed => "stopped by the launcher",
+    };
+    tracing::info!(
+        cluster_id,
+        played_secs = played.as_secs(),
+        outcome,
+        "game exited"
+    );
+
     if end.owns_slot {
         state.games.remove(cluster_id);
         state
@@ -737,16 +1006,20 @@ pub(crate) async fn finalize_session(
         // The folder stays materialized so it remains a real Minecraft directory
         // for external tools adopting drop-ins now keeps the UI right on close
         crate::game::import_manual_content(&state.services, cluster, cwd).await;
-    } else {
-        if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await {
-            tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
-        }
-        crate::game::unlink_cluster_logs(cwd).await;
+    } else if let Err(err) = crate::game::dematerialize_content(&state.services, cluster, cwd).await
+    {
+        tracing::warn!(cluster_id, error = %err, "failed to clear shared content on exit");
     }
+    state
+        .services
+        .events
+        .signal(oneclient_events::Signal::ClustersChanged);
 
     let name = &cluster.name;
     let reported = end.watch.as_ref().is_some_and(CrashWatch::reported_crash);
-    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported);
+    let load_failed = end.watch.as_ref().is_some_and(CrashWatch::load_failed);
+    let crashed = counts_as_crash(&end.outcome, end.diagnosis.as_ref(), reported)
+        || (load_failed && matches!(end.outcome, Exit::Observed { .. }));
 
     crate::bisect::record_bisect_exit(
         state,
@@ -949,13 +1222,37 @@ pub async fn repair_cluster(state: &Arc<LauncherState>, cluster_id: i64) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn wayland_only_jvm_args(
+    display: Option<std::ffi::OsString>,
+    wayland_display: Option<std::ffi::OsString>,
+) -> Vec<String> {
+    let has_x11 = display.is_some_and(|d| !d.is_empty());
+    let has_wayland = wayland_display.is_some_and(|d| !d.is_empty());
+    if has_x11 || !has_wayland {
+        return Vec::new();
+    }
+    vec![
+        "-DMC_DEBUG_ENABLED=true".to_owned(),
+        "-DMC_DEBUG_PREFER_WAYLAND=true".to_owned(),
+    ]
+}
+
 fn base_command(profile: &GameSettingsProfile, java_path: &str) -> (Command, Option<String>) {
-    let Some(wrapper) = profile
+    let wrapper = profile
         .hook_wrapper
         .as_deref()
         .map(str::trim)
-        .filter(|hook| !hook.is_empty())
-    else {
+        .filter(|hook| !hook.is_empty());
+    #[cfg(target_os = "linux")]
+    let mangohud = mangohud_wrapper(profile, wrapper);
+    #[cfg(target_os = "linux")]
+    let wrapper = mangohud.as_deref().or(wrapper);
+    #[cfg(target_os = "linux")]
+    let gamemode = gamemode_wrapper(profile, wrapper);
+    #[cfg(target_os = "linux")]
+    let wrapper = gamemode.as_deref().or(wrapper);
+    let Some(wrapper) = wrapper else {
         return (Command::new(java_path), None);
     };
 
@@ -970,26 +1267,83 @@ fn base_command(profile: &GameSettingsProfile, java_path: &str) -> (Command, Opt
     (command, Some(program.to_string()))
 }
 
-fn command_line(command: &std::process::Command, main_class: &str) -> String {
-    #[cfg(not(windows))]
-    const CONTINUATION: &str = " \\\n  ";
-    #[cfg(windows)]
-    const CONTINUATION: &str = " `\n  ";
+#[cfg(target_os = "linux")]
+fn gamemode_wrapper(profile: &GameSettingsProfile, wrapper: Option<&str>) -> Option<String> {
+    let enabled = profile
+        .os_extra
+        .as_ref()
+        .is_none_or(|extra| extra.enable_gamemode != Some(false));
+    wrap_with("gamemoderun", enabled, wrapper)
+}
 
-    let mut out = String::new();
-    if let Some(dir) = command.get_current_dir() {
-        let _ = writeln!(out, "cd {}", shell_quote(&dir.to_string_lossy()));
+#[cfg(target_os = "linux")]
+fn mangohud_wrapper(profile: &GameSettingsProfile, wrapper: Option<&str>) -> Option<String> {
+    let enabled = profile
+        .os_extra
+        .as_ref()
+        .is_some_and(|extra| extra.enable_mangohud == Some(true));
+    wrap_with("mangohud", enabled, wrapper)
+}
+
+/// Puts `tool` in front of the wrapper when it is turned on and installed
+#[cfg(target_os = "linux")]
+fn wrap_with(tool: &str, enabled: bool, wrapper: Option<&str>) -> Option<String> {
+    let already = wrapper.is_some_and(|w| w.split_whitespace().any(|p| p.ends_with(tool)));
+    (enabled && !already && on_path(tool))
+        .then(|| wrapper.map_or_else(|| tool.to_string(), |w| format!("{tool} {w}")))
+}
+
+#[cfg(target_os = "linux")]
+fn on_path(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod wrapper_tests {
+    use super::wrap_with;
+
+    #[test]
+    fn a_tool_that_is_off_or_already_there_is_not_added() {
+        assert_eq!(wrap_with("mangohud", false, None), None);
+        assert_eq!(wrap_with("mangohud", true, Some("/usr/bin/mangohud")), None);
+        assert_eq!(
+            wrap_with("gamemoderun", true, Some("gamemoderun gamescope")),
+            None
+        );
     }
+}
 
+fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "APIKEY",
+        "API_KEY",
+        "CREDENTIAL",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+}
+
+fn command_line(command: &std::process::Command) -> String {
+    let mut out = String::new();
     for (key, value) in command.get_envs() {
         let (key, Some(value)) = (key.to_string_lossy(), value) else {
             continue;
         };
-        let value = shell_quote(&value.to_string_lossy());
+        let value = if is_secret_key(&key) {
+            "[censored]".to_string()
+        } else {
+            shell_quote(&value.to_string_lossy())
+        };
         #[cfg(not(windows))]
         let _ = write!(out, "{key}={value} ");
         #[cfg(windows)]
-        let _ = writeln!(out, "$env:{key} = {value}");
+        let _ = write!(out, "$env:{key} = {value}; ");
     }
 
     #[cfg(windows)]
@@ -999,17 +1353,12 @@ fn command_line(command: &std::process::Command, main_class: &str) -> String {
     out += &shell_quote(&command.get_program().to_string_lossy());
 
     for arg in command.get_args() {
-        let arg = arg.to_string_lossy();
-        let arg = oneclient_cluster::logs::censor(&arg);
-        out += if arg.starts_with('-') || arg == main_class {
-            CONTINUATION
-        } else {
-            " "
-        };
-        out += &shell_quote(&arg);
+        out += " ";
+        out += &shell_quote(&arg.to_string_lossy());
     }
 
-    out
+    // A flag and its token are separate arguments, so only the joined line can be censored
+    oneclient_cluster::logs::censor(&out).into_owned()
 }
 
 #[cfg(not(windows))]
@@ -1032,6 +1381,7 @@ fn shell_quote(arg: &str) -> String {
 
 fn apply_env(command: &mut Command, profile: &GameSettingsProfile) {
     command.env_remove("_JAVA_OPTIONS");
+    oneclient_common::process::strip_appimage_env(command.as_std_mut());
     #[cfg(all(unix, not(target_os = "macos")))]
     command.env("LC_ALL", "C.UTF-8");
 
@@ -1041,6 +1391,23 @@ fn apply_env(command: &mut Command, profile: &GameSettingsProfile) {
                 command.env(key, value);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod launch_env_tests {
+    use super::{Command, GameSettingsProfile, apply_env};
+
+    #[test]
+    fn each_key_value_pair_reaches_the_game_process() {
+        let mut profile = GameSettingsProfile::default_global_profile();
+        profile.launch_env = Some("FOO=1  BAR=two NOT_A_PAIR".into());
+        let mut command = Command::new("java");
+        apply_env(&mut command, &profile);
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        assert!(envs.contains(&("FOO".as_ref(), Some("1".as_ref()))));
+        assert!(envs.contains(&("BAR".as_ref(), Some("two".as_ref()))));
+        assert!(!envs.iter().any(|(key, _)| *key == "NOT_A_PAIR"));
     }
 }
 
@@ -1065,6 +1432,7 @@ async fn run_hook(hook: Option<&str>, cwd: &Path) -> Option<String> {
     command.stderr(Stdio::piped());
     command.stdin(Stdio::null());
     oneclient_common::process::no_window(command.as_std_mut());
+    oneclient_common::process::strip_appimage_env(command.as_std_mut());
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -1204,5 +1572,53 @@ mod tests {
     fn an_unobserved_exit_counts_when_the_game_wrote_a_crash_report() {
         assert!(counts_as_crash(&Exit::Inferred, None, true));
         assert!(!counts_as_crash(&Exit::Inferred, None, false));
+    }
+
+    #[test]
+    fn the_command_line_never_holds_a_secret() {
+        let mut command = std::process::Command::new("java");
+        command
+            .env("GITHUB_TOKEN", "OPAQUE1")
+            .args(["--accessToken", "OPAQUE2", "--session=OPAQUE3"])
+            .args(["--width", "854"]);
+
+        let line = command_line(&command);
+
+        assert!(!line.contains("OPAQUE"), "{line}");
+        assert!(line.contains("854"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod jvm_arg_tests {
+    use super::jvm_args_with;
+
+    #[test]
+    fn the_extra_argument_lands_after_the_profile() {
+        assert_eq!(jvm_args_with(Some("-Xss2m"), Some("-Da=1")), "-Xss2m -Da=1");
+        assert_eq!(jvm_args_with(None, Some("-Da=1")), "-Da=1");
+        assert_eq!(jvm_args_with(Some("-Xss2m"), None), "-Xss2m");
+        assert_eq!(jvm_args_with(None, None), "");
+    }
+}
+
+#[cfg(test)]
+mod wayland_tests {
+    use super::wayland_only_jvm_args;
+
+    #[test]
+    fn prefers_wayland_only_when_there_is_no_x_server() {
+        let wayland = Some("wayland-1".into());
+        assert_eq!(
+            wayland_only_jvm_args(None, wayland.clone()),
+            ["-DMC_DEBUG_ENABLED=true", "-DMC_DEBUG_PREFER_WAYLAND=true"]
+        );
+        assert_eq!(
+            wayland_only_jvm_args(Some("".into()), wayland.clone()).len(),
+            2
+        );
+        assert!(wayland_only_jvm_args(Some(":0".into()), wayland).is_empty());
+        assert!(wayland_only_jvm_args(Some(":0".into()), None).is_empty());
+        assert!(wayland_only_jvm_args(None, None).is_empty());
     }
 }

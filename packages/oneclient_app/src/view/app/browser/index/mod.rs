@@ -9,16 +9,16 @@ use oneclient_common::domain::GameLoader;
 use oneclient_common::parse_mc_version;
 use oneclient_common::search::normalize_query;
 use oneclient_content::packages::types::ProjectSummary;
-use oneclient_content::packages::types::SearchSort;
+use oneclient_content::packages::types::{SearchSide, SearchSort};
 use oneclient_content::packages::{ContentType, ProviderId};
 use oneclient_core::VersionMetadata;
 use oneclient_core::clusters::Cluster;
 use oneclient_core::settings::ViewLayout;
 
 use crate::components::{
-    Dropdown, Icon, IconType, Pagination, ScrollArea, Segment, SegmentedControl, TextInput,
+    Dropdown, Icon, IconType, Pagination, ScrollArea, Segment, SegmentedControl, TabBar, TabItem,
+    TextInput,
 };
-use crate::hooks::use_cluster;
 use crate::hooks::{
     BROWSE_PAGE_SIZE, BrowserUiState, bundle_overrides_map, bundles_with_status_items,
     category_list, cluster_content_items, content_type_for_slug, pick_version_metadata,
@@ -27,23 +27,29 @@ use crate::hooks::{
     use_cluster_content, use_clusters, use_debounced, use_package_categories, use_package_search,
     use_versions, use_view_state, versions_metadata,
 };
+use crate::hooks::{SearchOverride, use_cluster};
 use crate::i18n::{t, tf};
+use crate::layout::replace_route;
 use crate::routes::Route;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::grid_columns_for_width;
 use crate::view::app::cluster::supports_datapacks;
 use crate::view::app::clusters::ClusterPickerButton;
 
 use super::{
     EnableButton, EnableVariant, InstallSource, Installed, ModpackVersionPrompt, PackageBanner,
-    Thumbnail, WorldInstallPrompt, installed_map, minecraft_choices, preferred_version,
+    Thumbnail, WorldInstallPrompt, install_pick, installed_map, minecraft_choices,
+    preferred_version, uses_loader, versions_request,
 };
 use crate::utils::abbreviate_number;
 
 mod cards;
+mod override_modal;
 mod sidebar;
 mod skeletons;
 use cards::{empty_state, grid_row, list_row};
+use override_modal::OverrideButton;
+pub(super) use override_modal::summary as override_summary;
 use sidebar::CategorySidebar;
 use skeletons::{SkeletonListRow, skeleton_grid_row};
 
@@ -91,6 +97,24 @@ fn loaders() -> [(Option<GameLoader>, &'static str); 4] {
     ]
 }
 
+fn sides() -> [(Option<SearchSide>, &'static str); 4] {
+    [
+        (None, t("oneclient.browser.index.side.any")),
+        (
+            Some(SearchSide::Client),
+            t("oneclient.browser.index.side.client"),
+        ),
+        (
+            Some(SearchSide::Server),
+            t("oneclient.browser.index.side.server"),
+        ),
+        (
+            Some(SearchSide::Both),
+            t("oneclient.browser.index.side.both"),
+        ),
+    ]
+}
+
 fn browse_types() -> [(&'static str, &'static str); 5] {
     [
         ("mod", t("oneclient.browser.index.type.mods")),
@@ -130,7 +154,7 @@ fn type_title(package_type: &str) -> &'static str {
         .map_or(t("oneclient.browser.index.type.mods"), |(_, title)| *title)
 }
 
-fn state_key(cluster_id: i64, package_type: &str, pick_cluster: bool) -> String {
+pub(super) fn state_key(cluster_id: i64, package_type: &str, pick_cluster: bool) -> String {
     if pick_cluster && content_type_for_slug(package_type) == ContentType::Modpack {
         package_type.to_string()
     } else {
@@ -168,7 +192,7 @@ impl Component for Browser {
             });
         use_side_effect_with_deps(&redirect, move |redirect: &Option<Route>| {
             if let Some(route) = redirect.clone() {
-                let _ = RouterContext::get().replace(route);
+                replace_route(route);
             }
         });
 
@@ -195,7 +219,7 @@ struct BrowserBody {
 }
 
 impl KeyExt for BrowserBody {
-    fn write_key(&mut self) -> &mut DiffKey {
+    fn key_mut(&mut self) -> &mut DiffKey {
         &mut self.key
     }
 }
@@ -218,6 +242,8 @@ impl Component for BrowserBody {
         let selected_categories = use_state(|| saved.categories.clone());
         let sort = use_state(|| saved.sort);
         let loader = use_state(|| saved.loader);
+        let side = use_state(|| saved.side);
+        let search_override = use_state(|| saved.search_override.clone());
         let page = use_state(|| saved.page);
 
         {
@@ -230,6 +256,8 @@ impl Component for BrowserBody {
                     categories: selected_categories.read().clone(),
                     sort: *sort.read(),
                     loader: *loader.read(),
+                    side: *side.read(),
+                    search_override: search_override.read().clone(),
                     page: *page.read(),
                 };
                 store.write().insert(key.clone(), snapshot);
@@ -247,20 +275,29 @@ impl Component for BrowserBody {
         let cats = selected_categories.read().clone();
 
         let targets_cluster = content_type != ContentType::Modpack;
+        let overridden = search_override.read().clone().filter(|_| !cluster_modpacks);
         let compat_cluster = cluster
             .as_ref()
-            .filter(|_| compat && (targets_cluster || cluster_modpacks));
-        let game_versions = compat_cluster
-            .map(|c| vec![c.mc_version.clone()])
-            .unwrap_or_default();
-        let loader_fixed = compat_cluster.is_some_and(|c| {
-            content_type == ContentType::Mod || (cluster_modpacks && c.mc_loader.is_modded())
-        });
-        let loader_filterable =
-            matches!(content_type, ContentType::Mod | ContentType::Modpack) && !loader_fixed;
+            .filter(|_| compat && (targets_cluster || cluster_modpacks) && overridden.is_none());
+        let game_versions = match &overridden {
+            Some(o) => o.version.clone().into_iter().collect(),
+            None => compat_cluster
+                .map(|c| vec![c.mc_version.clone()])
+                .unwrap_or_default(),
+        };
+        let loader_fixed = overridden.is_some()
+            || compat_cluster.is_some_and(|c| {
+                content_type == ContentType::Mod || (cluster_modpacks && c.mc_loader.is_modded())
+            });
+        let loader_filterable = uses_loader(content_type) && !loader_fixed;
         let picked_loader = (*loader.read()).filter(|_| loader_filterable);
-        let loaders = match (loader_fixed, compat_cluster) {
-            (true, Some(c)) => vec![c.mc_loader],
+        let loaders = match (&overridden, compat_cluster) {
+            (Some(o), _) => o
+                .loader
+                .filter(|_| uses_loader(content_type))
+                .into_iter()
+                .collect(),
+            (None, Some(c)) if loader_fixed => vec![c.mc_loader],
             _ => picked_loader.into_iter().collect(),
         };
         let curseforge_blocked = loader_fixed && loaders.contains(&GameLoader::Ornithe);
@@ -268,12 +305,15 @@ impl Component for BrowserBody {
             provider.set(ProviderId::Modrinth);
         }
         let provider_id = *provider.read();
+        let side_filterable =
+            content_type == ContentType::Mod && provider_id == ProviderId::Modrinth;
+        let picked_side = (*side.read()).filter(|_| side_filterable);
 
         let mut page_state = page;
         // Normalised like the search key so a query differing only by a space does not reset the page
         let sort_by = *sort.read();
         let signature = format!(
-            "{provider_id:?}|{}|{compat}|{}|{sort_by:?}|{picked_loader:?}",
+            "{provider_id:?}|{}|{compat}|{}|{sort_by:?}|{picked_loader:?}|{picked_side:?}|{overridden:?}",
             normalize_query(&debounced_query.read()).to_lowercase(),
             cats.join(",")
         );
@@ -293,6 +333,7 @@ impl Component for BrowserBody {
             loaders,
             cats.clone(),
             sort_by,
+            picked_side,
             *page.read(),
         );
         let categories_query = use_package_categories(provider_id, content_type);
@@ -352,6 +393,14 @@ impl Component for BrowserBody {
             .padding(Gaps::new(0., SCROLLBAR_GUTTER, 0., 0.));
 
         let pkg = package_type.clone();
+        let ovr = overridden.clone().or_else(|| {
+            picked_loader
+                .filter(|_| content_type == ContentType::Modpack)
+                .map(|loader| SearchOverride {
+                    loader: Some(loader),
+                    version: None,
+                })
+        });
         let results = if !packages.is_empty() {
             match mode {
                 ViewLayout::Grid => {
@@ -366,6 +415,7 @@ impl Component for BrowserBody {
                             &installed,
                             cols,
                             cluster_modpacks,
+                            ovr.clone(),
                         )
                         .into_element()
                     })
@@ -377,6 +427,7 @@ impl Component for BrowserBody {
                         &pkg,
                         &installed,
                         cluster_modpacks,
+                        ovr.clone(),
                     )
                     .into_element()
                 }),
@@ -418,15 +469,30 @@ impl Component for BrowserBody {
                         };
                         (verb, c.name.clone())
                     }),
-                (self.pick_cluster && targets_cluster).then(|| ClusterPicker {
+                self.pick_cluster.then(|| ClusterPicker {
                     cluster_id,
                     package_type: package_type.clone(),
+                    disabled: !targets_cluster,
+                }),
+                (!cluster_modpacks).then(|| OverrideButton {
+                    content_type,
+                    search_override,
+                    picked_loader,
+                    cluster: cluster
+                        .as_ref()
+                        .filter(|_| targets_cluster)
+                        .map(|c| (c.mc_loader, c.mc_version.clone())),
                 }),
                 provider,
                 curseforge_blocked,
                 query,
                 controls_width,
             ))
+            .child(TypePicker {
+                cluster_id,
+                package_type: package_type.clone(),
+                pick_cluster: self.pick_cluster,
+            })
             .child(
                 rect()
                     .horizontal()
@@ -438,12 +504,6 @@ impl Component for BrowserBody {
                             .vertical()
                             .width(Size::px(CATEGORY_SIDEBAR_W))
                             .height(Size::fill())
-                            .spacing(14.)
-                            .child(TypePicker {
-                                cluster_id,
-                                package_type: package_type.clone(),
-                                pick_cluster: self.pick_cluster,
-                            })
                             .maybe(!all_categories.is_empty(), |el| {
                                 el.child(CategorySidebar {
                                     categories: all_categories,
@@ -465,6 +525,7 @@ impl Component for BrowserBody {
                                 pending,
                                 sort,
                                 loader_filterable.then_some(loader),
+                                side_filterable.then_some(side),
                                 view_mode,
                             ))
                             .child(
@@ -494,10 +555,12 @@ impl Component for BrowserBody {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn header(
     package_type: &str,
     target: Option<(&'static str, String)>,
     picker: Option<ClusterPicker>,
+    override_button: Option<OverrideButton>,
     provider: State<ProviderId>,
     curseforge_blocked: bool,
     query: State<String>,
@@ -533,15 +596,24 @@ fn header(
                             "oneclient.browser.index.title",
                             &[&type_title(package_type)],
                         ))
-                        .font_size(32.)
+                        .font_size(text_size(32.))
                         .font_weight(FontWeight::BOLD)
                         .color(colors::fg_primary()),
                 )
-                .maybe_child(match picker {
-                    Some(picker) => Some(picker.into_element()),
-                    // Without the picker the cluster is fixed so the same pill is read-only
-                    None => target.map(|(verb, name)| target_pill(verb, &name).into_element()),
-                }),
+                .child(
+                    rect()
+                        .horizontal()
+                        .cross_align(Alignment::End)
+                        .spacing(8.)
+                        .maybe_child(match picker {
+                            Some(picker) => Some(picker.into_element()),
+                            // Without the picker the cluster is fixed so the same pill is read-only
+                            None => {
+                                target.map(|(verb, name)| target_pill(verb, &name).into_element())
+                            }
+                        })
+                        .maybe_child(override_button),
+                ),
         )
         .child(rect().width(Size::flex(1.0)))
         .child(
@@ -564,6 +636,8 @@ fn header(
         )
         .child(
             TextInput::new(query)
+                .search()
+                .clearable()
                 .width(Size::px(search_width))
                 .placeholder(t("oneclient.browser.index.search"))
                 .leading(
@@ -583,23 +657,24 @@ fn target_pill(verb: &'static str, name: &str) -> impl IntoElement {
         .height(Size::px(30.))
         .spacing(6.)
         .padding(Gaps::new_symmetric(0., 10.))
-        .corner_radius(CornerRadius::new_all(6.))
+        .corner_radius(rounded(6.))
         .background(colors::ghost_overlay())
         .child(
             label()
                 .text(verb)
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .color(colors::fg_secondary()),
         )
         .child(
             label()
                 .text(name.to_string())
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .max_lines(1)
                 .color(colors::fg_primary()),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn results_toolbar(
     total: usize,
     current_page: usize,
@@ -607,12 +682,17 @@ fn results_toolbar(
     pending: bool,
     sort: State<SearchSort>,
     loader: Option<State<Option<GameLoader>>>,
+    side: Option<State<Option<SearchSide>>>,
     view_mode: State<ViewLayout>,
 ) -> impl IntoElement {
     // Blank rather than a stale count while a page is in flight
     let summary = match (pending, pages) {
         (false, Some(pages)) => tf(
-            "oneclient.browser.index.summary",
+            if total == 1 {
+                "oneclient.browser.index.summary.one"
+            } else {
+                "oneclient.browser.index.summary"
+            },
             &[
                 &abbreviate_number(total as u64),
                 &(current_page + 1),
@@ -631,10 +711,11 @@ fn results_toolbar(
         .child(
             label()
                 .text(summary)
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .color(colors::fg_primary().with_a(140)),
         )
         .child(rect().width(Size::flex(1.0)))
+        .maybe_child(side.map(|side| SidePicker { side }))
         .maybe_child(loader.map(|loader| LoaderPicker { loader }))
         .child(SortPicker { sort })
         .child(
@@ -705,10 +786,38 @@ impl Component for LoaderPicker {
     }
 }
 
+#[derive(PartialEq)]
+struct SidePicker {
+    side: State<Option<SearchSide>>,
+}
+
+impl Component for SidePicker {
+    fn render(&self) -> impl IntoElement {
+        let mut side = self.side;
+        let current = *side.read();
+
+        let labels: Vec<String> = sides().iter().map(|(_, l)| (*l).to_string()).collect();
+        let selected = sides()
+            .iter()
+            .find(|(s, _)| *s == current)
+            .map_or(t("oneclient.browser.index.side.any"), |(_, l)| *l);
+
+        Dropdown::new(selected, labels)
+            .width(Size::px(132.))
+            .height(Size::px(30.))
+            .tooltip(t("oneclient.browser.index.side.tooltip"))
+            .on_select(move |idx: usize| {
+                if let Some((picked, _)) = sides().get(idx) {
+                    side.set(*picked);
+                }
+            })
+    }
+}
+
 /// Falls back to the bare version while the manifest hasn't arrived or doesn't cover it
 fn version_name(metadata: &[VersionMetadata], cluster: &Cluster) -> String {
     if cluster.user_created {
-        return format!("{} {}", cluster.mc_version, cluster.mc_loader);
+        return cluster.default_name();
     }
     parse_mc_version(&cluster.mc_version)
         .and_then(|parsed| {
@@ -734,37 +843,56 @@ impl Component for TypePicker {
     fn render(&self) -> impl IntoElement {
         let cluster_id = self.cluster_id;
         let pick_cluster = self.pick_cluster;
-        let current = self.package_type.clone();
+        let current = self.package_type.as_str();
         let cluster = use_cluster(cluster_id);
         let datapacks = cluster
             .as_ref()
             .is_none_or(|c| supports_datapacks(&c.mc_version));
         let mod_loader = cluster.as_ref().is_none_or(|c| !c.lacks_mod_loader());
 
-        let types: Vec<(&str, &str)> = browse_types()
+        let tabs = browse_types()
             .into_iter()
             .filter(|(slug, _)| datapacks || *slug != DATAPACK_SLUG)
             .filter(|(slug, _)| mod_loader || !LOADER_SLUGS.contains(slug))
-            .collect();
-        let labels: Vec<String> = types
-            .iter()
-            .map(|(_, title)| (*title).to_string())
-            .collect();
-        let selected = type_title(&self.package_type).to_string();
-
-        Dropdown::new(selected, labels)
-            .width(Size::px(CATEGORY_SIDEBAR_W))
-            .height(Size::px(30.))
-            .on_select(move |idx: usize| {
-                let picked = types.get(idx).filter(|(slug, _)| *slug != current);
-                if let Some((slug, _)) = picked {
-                    let _ = RouterContext::get().push(Route::Browser {
-                        cluster_id,
-                        package_type: (*slug).to_string(),
-                        pick_cluster,
-                    });
+            .map(|(slug, title)| {
+                let active = slug == current;
+                let tab = TabItem::new(title, active);
+                if active {
+                    return tab;
                 }
-            })
+                let route = Route::Browser {
+                    cluster_id,
+                    package_type: slug.to_string(),
+                    pick_cluster,
+                };
+                tab.on_press(move |_| {
+                    let _ = RouterContext::get().push(route.clone());
+                })
+            });
+
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .height(Size::px(38.))
+            .cross_align(Alignment::Center)
+            .border(
+                Border::new()
+                    .fill(colors::component_border())
+                    .width(BorderWidth {
+                        top: 0.,
+                        right: 0.,
+                        bottom: 1.,
+                        left: 0.,
+                    }),
+            )
+            .child(
+                TabBar::new()
+                    .width(Size::auto())
+                    .height(Size::fill())
+                    .spacing(22.)
+                    .font_size(text_size(13.))
+                    .tabs(tabs),
+            )
     }
 }
 
@@ -773,6 +901,7 @@ impl Component for TypePicker {
 struct ClusterPicker {
     cluster_id: i64,
     package_type: String,
+    disabled: bool,
 }
 
 impl Component for ClusterPicker {
@@ -797,6 +926,7 @@ impl Component for ClusterPicker {
                 only: None,
                 width: Size::px(240.),
                 height: 28.,
+                disabled: self.disabled,
                 on_pick: (move |cluster: Cluster| {
                     let to_type = browsable_type(&package_type, &cluster);
                     let carried = (to_type == package_type)
@@ -808,7 +938,7 @@ impl Component for ClusterPicker {
                             BrowserUiState { page: 0, ..saved },
                         );
                     }
-                    let _ = RouterContext::get().replace(Route::Browser {
+                    replace_route(Route::Browser {
                         cluster_id: cluster.id,
                         package_type: to_type,
                         pick_cluster: true,

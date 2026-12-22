@@ -6,7 +6,7 @@ use freya::animation::{AnimNum, Ease, OnCreation, use_animation};
 use freya::prelude::*;
 
 use crate::components::OVERLAY_MAX_LEVEL;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, clamp_to_window, window_logical_size};
 
 const SHOW_DELAY: Duration = Duration::from_millis(400);
@@ -68,6 +68,8 @@ struct AnchorState {
     owner: u64,
     area: Rc<Cell<AnchorRect>>,
     generation: Rc<Cell<u64>>,
+    /// Set by a press until the pointer leaves, so a dialog the press opened isn't covered by the tooltip
+    pressed: Rc<Cell<bool>>,
     text: Box<str>,
     placement: TooltipPlacement,
 }
@@ -85,6 +87,7 @@ pub fn use_tooltip_anchor(text: Option<Box<str>>, placement: TooltipPlacement) -
     });
     let area = use_hook(|| Rc::new(Cell::new(AnchorRect::default())));
     let generation = use_hook(|| Rc::new(Cell::new(0u64)));
+    let pressed = use_hook(|| Rc::new(Cell::new(false)));
 
     let abandoned = generation.clone();
     use_drop(move || abandoned.set(abandoned.get() + 1));
@@ -94,6 +97,7 @@ pub fn use_tooltip_anchor(text: Option<Box<str>>, placement: TooltipPlacement) -
         owner,
         area,
         generation,
+        pressed,
         text,
         placement,
     }))
@@ -121,6 +125,9 @@ impl TooltipAnchor {
             });
         })
         .on_pointer_enter(move |e: Event<PointerEventData>| {
+            if enter.pressed.get() {
+                return;
+            }
             let global = e.global_location();
             let element = e.element_location();
 
@@ -147,8 +154,14 @@ impl TooltipAnchor {
                 }
             });
         })
-        .on_pointer_leave(move |_| hide(&leave))
-        .on_mouse_down(move |_| hide(&pressed))
+        .on_pointer_leave(move |_| {
+            leave.pressed.set(false);
+            hide(&leave);
+        })
+        .on_mouse_down(move |_| {
+            pressed.pressed.set(true);
+            hide(&pressed);
+        })
         .on_wheel(move |_| hide(&scrolled))
     }
 }
@@ -216,7 +229,7 @@ struct TooltipBubble {
 }
 
 impl KeyExt for TooltipBubble {
-    fn write_key(&mut self) -> &mut DiffKey {
+    fn key_mut(&mut self) -> &mut DiffKey {
         &mut self.key
     }
 }
@@ -241,7 +254,7 @@ impl Component for TooltipBubble {
             .opacity(if placed { fade.read().value() } else { 0. })
             .max_width(Size::px(MAX_WIDTH))
             .padding(Gaps::new_symmetric(5., 9.))
-            .corner_radius(CornerRadius::new_all(8.))
+            .corner_radius(rounded(8.))
             .background(colors::page_elevated())
             .border(border_all_color(1., colors::component_border()))
             .on_sized(move |e: Event<SizedEventData>| {
@@ -256,9 +269,8 @@ impl Component for TooltipBubble {
             .child(
                 label()
                     .text(self.text.to_string())
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .max_lines(2)
                     .color(colors::fg_primary()),
             )
     }

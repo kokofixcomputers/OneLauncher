@@ -7,6 +7,9 @@ pub enum ClusterFlag {
     ResetUnfinished,
     BundleJavaOverride,
     LoaderUpdate,
+    LoaderPick,
+    LastAccount,
+    SkipAccountPrompt,
 }
 
 impl ClusterFlag {
@@ -16,6 +19,9 @@ impl ClusterFlag {
             Self::ResetUnfinished => "reset-unfinished",
             Self::BundleJavaOverride => "bundle-java-override",
             Self::LoaderUpdate => "loader-update",
+            Self::LoaderPick => "loader-pick",
+            Self::LastAccount => "last-account",
+            Self::SkipAccountPrompt => "skip-account-prompt",
         }
     }
 }

@@ -2,15 +2,19 @@ use freya::animation::*;
 use freya::prelude::*;
 use freya::router::*;
 use oneclient_common::parse_mc_version;
+use oneclient_content::packages::ContentType;
 
 use crate::components::{Button, Icon, IconType, TabBar, TabItem};
 use crate::hooks::{
-    use_bisect, use_cluster, use_dispatch, use_game_snapshot, use_launcher, use_version_metadata,
+    cluster_content_items, query_is_loading, use_bisect, use_cluster, use_cluster_content,
+    use_dispatch, use_game_snapshot, use_launcher, use_version_metadata,
 };
 use crate::i18n::t;
 use crate::routes::Route;
-use crate::theme::colors;
+use crate::theme::{colors, text_size};
 use crate::ui::entrance_motion_layer;
+use crate::view::app::ExportInstanceModal;
+use crate::view::app::cluster::is_litematica;
 use crate::view::app::{launch_button_state, launch_syncing, use_shared_dir_taken};
 
 const HEADER_HEIGHT: f32 = 64.;
@@ -31,6 +35,7 @@ pub enum ClusterViewShellTab {
     Textures,
     Worlds,
     DataPacks,
+    Litematica,
     Settings,
 }
 
@@ -46,6 +51,7 @@ impl ClusterViewShellTab {
             Self::Textures => t("oneclient.layout.cluster.tab.textures"),
             Self::Worlds => t("oneclient.layout.cluster.tab.worlds"),
             Self::DataPacks => t("oneclient.layout.cluster.tab.data_packs"),
+            Self::Litematica => t("oneclient.layout.cluster.tab.litematica"),
             Self::Settings => t("oneclient.layout.cluster.tab.settings"),
         }
     }
@@ -61,6 +67,7 @@ impl ClusterViewShellTab {
             Self::Textures => Some(Route::ClusterTextures { cluster_id }),
             Self::Worlds => Some(Route::ClusterWorlds { cluster_id }),
             Self::DataPacks => Some(Route::ClusterDataPacks { cluster_id }),
+            Self::Litematica => Some(Route::ClusterLitematica { cluster_id }),
             Self::Settings => Some(Route::ClusterSettings { cluster_id }),
         }
     }
@@ -75,8 +82,9 @@ impl ClusterViewShellTab {
             Self::Textures => 5,
             Self::Worlds => 6,
             Self::DataPacks => 7,
-            Self::Settings => 8,
-            Self::GameLog => 9,
+            Self::Litematica => 8,
+            Self::Settings => 9,
+            Self::GameLog => 10,
         }
     }
 }
@@ -98,6 +106,7 @@ fn route_cluster(route: &Route) -> Option<(i64, ClusterViewShellTab)> {
         Route::ClusterTextures { cluster_id } => (*cluster_id, ClusterViewShellTab::Textures),
         Route::ClusterWorlds { cluster_id } => (*cluster_id, ClusterViewShellTab::Worlds),
         Route::ClusterDataPacks { cluster_id } => (*cluster_id, ClusterViewShellTab::DataPacks),
+        Route::ClusterLitematica { cluster_id } => (*cluster_id, ClusterViewShellTab::Litematica),
         Route::ClusterSettings { cluster_id } => (*cluster_id, ClusterViewShellTab::Settings),
         _ => return None,
     })
@@ -117,16 +126,19 @@ impl Component for ClusterShell {
         let launcher = use_launcher();
         let cluster = use_cluster(cluster_id);
         let syncing = launch_syncing(&launcher, cluster.as_ref().is_none_or(|c| c.uses_bundles()));
-        let shared_dir_taken = use_shared_dir_taken(cluster_id);
+        let (shared_dir_taken, folder_in_use_tooltip) = use_shared_dir_taken(cluster_id);
 
         let show_game_log = game.is_active(cluster_id);
         let show_datapacks = cluster
             .as_ref()
             .is_none_or(|c| crate::view::app::cluster::supports_datapacks(&c.mc_version));
         let show_mod_tabs = cluster.as_ref().is_none_or(|c| !c.lacks_mod_loader());
+        let mods_query = use_cluster_content(cluster_id, ContentType::Mod);
+        let show_litematica = is_litematica(&cluster_content_items(&mods_query));
         let launch_state = launch_button_state(&game, cluster_id, syncing, shared_dir_taken);
         let bisecting = use_bisect(cluster_id).is_some();
         let mut question_hidden = use_state(|| false);
+        let mut sharing = use_state(|| false);
         let open_game_output = use_state(|| false);
         use_hook(move || {
             provide_root_context(crate::view::app::cluster::OpenGameOutput(open_game_output))
@@ -135,16 +147,19 @@ impl Component for ClusterShell {
             question_hidden.set(false)
         });
 
-        let hidden_tab = !show_mod_tabs
-            && matches!(
-                active_tab,
-                ClusterViewShellTab::Mods | ClusterViewShellTab::Shaders
-            );
+        let hidden_tab = (!show_litematica
+            && !query_is_loading(&mods_query)
+            && active_tab == ClusterViewShellTab::Litematica)
+            || !show_mod_tabs
+                && matches!(
+                    active_tab,
+                    ClusterViewShellTab::Mods | ClusterViewShellTab::Shaders
+                );
         use_side_effect_with_deps(
             &hidden_tab.then_some(cluster_id),
             move |redirect: &Option<i64>| {
                 if let Some(cluster_id) = *redirect {
-                    let _ = RouterContext::get().replace(Route::ClusterOverview { cluster_id });
+                    super::replace_route(Route::ClusterOverview { cluster_id });
                 }
             },
         );
@@ -162,18 +177,18 @@ impl Component for ClusterShell {
 
         let header = cluster.as_ref().map(|cluster| {
             let loader_version = format!("{} {}", cluster.mc_loader, cluster.mc_version);
-            let (title, subtitle) = if cluster.user_created {
-                let subtitle = cluster
-                    .description
-                    .clone()
-                    .filter(|d| !d.trim().is_empty())
-                    .unwrap_or(loader_version);
-                (cluster.name.clone(), subtitle)
+            let description = cluster.description.clone().filter(|d| !d.trim().is_empty());
+            let title = if cluster.has_own_name() {
+                cluster.name.clone()
             } else {
-                let subtitle = metadata
-                    .and_then(|m| m.long_description)
-                    .unwrap_or_else(|| cluster.name.clone());
-                (loader_version, subtitle)
+                loader_version.clone()
+            };
+            let subtitle = if cluster.user_created {
+                description.unwrap_or(loader_version)
+            } else {
+                description
+                    .or_else(|| metadata.and_then(|m| m.long_description))
+                    .unwrap_or_else(|| cluster.name.clone())
             };
             cluster_header(
                 title,
@@ -181,8 +196,12 @@ impl Component for ClusterShell {
                 cluster_id,
                 dispatch,
                 launch_state,
+                folder_in_use_tooltip,
                 game.is_running(cluster_id),
-                cluster.game_dir().ok(),
+                // The instance's own folder, like the Versions page row button -
+                // game_dir() would open the shared group dir for shared clusters
+                cluster.dir().ok(),
+                sharing,
             )
             .into_element()
         });
@@ -217,6 +236,7 @@ impl Component for ClusterShell {
                         show_game_log,
                         show_datapacks,
                         show_mod_tabs,
+                        show_litematica,
                     )),
             )
             .child(
@@ -232,6 +252,12 @@ impl Component for ClusterShell {
                     cluster_id,
                     hidden: question_hidden,
                 }
+                .into_element()
+            }))
+            .maybe_child(cluster.as_ref().filter(|_| *sharing.read()).map(|cluster| {
+                ExportInstanceModal::new(cluster_id, cluster.name.clone(), move |()| {
+                    sharing.set(false)
+                })
                 .into_element()
             }))
     }
@@ -275,7 +301,7 @@ impl Component for ClusterContentOutlet {
 
         use_side_effect_with_deps(&anim_finished, move |&finished| {
             if finished {
-                Platform::get().send(UserEvent::RequestRedraw);
+                Platform::get().current_window().request_redraw();
             }
         });
 
@@ -300,14 +326,17 @@ impl Component for ClusterContentOutlet {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn cluster_header(
     title: String,
     subtitle: String,
     cluster_id: i64,
     dispatch: crate::Actions,
     launch_state: (&'static str, bool),
+    launch_tooltip: Option<String>,
     running: bool,
     folder: Option<std::path::PathBuf>,
+    mut sharing: State<bool>,
 ) -> impl IntoElement {
     let (launch_label, launch_enabled) = launch_state;
     let kill_dispatch = dispatch.clone();
@@ -327,14 +356,14 @@ fn cluster_header(
                 .child(
                     label()
                         .text(title)
-                        .font_size(28.)
+                        .font_size(text_size(28.))
                         .font_weight(FontWeight::BOLD)
                         .color(colors::fg_primary()),
                 )
                 .child(
                     label()
                         .text(subtitle)
-                        .font_size(12.)
+                        .font_size(text_size(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .color(colors::fg_secondary()),
                 ),
@@ -349,6 +378,16 @@ fn cluster_header(
                         .width(Size::px(ACTION_HEIGHT))
                         .height(Size::px(ACTION_HEIGHT))
                 }))
+                .child(
+                    Button::new()
+                        .secondary()
+                        .icon()
+                        .width(Size::px(ACTION_HEIGHT))
+                        .height(Size::px(ACTION_HEIGHT))
+                        .tooltip(t("oneclient.layout.cluster.share"))
+                        .on_press(move |_| sharing.set(true))
+                        .child(Icon::new(IconType::Share01).size(ACTION_ICON_SIZE)),
+                )
                 .maybe(running, |el| {
                     el.child(
                         Button::new()
@@ -367,6 +406,7 @@ fn cluster_header(
                         .large()
                         .height(Size::px(ACTION_HEIGHT))
                         .enabled(launch_enabled)
+                        .map(launch_tooltip.filter(|_| !launch_enabled), Button::tooltip)
                         .on_press(move |_| {
                             if launch_enabled {
                                 dispatch.launch_cluster(cluster_id);
@@ -383,6 +423,7 @@ fn cluster_tabs(
     show_game_log: bool,
     show_datapacks: bool,
     show_mod_tabs: bool,
+    show_litematica: bool,
 ) -> impl IntoElement {
     let tabs = [
         Some(ClusterViewShellTab::Overview),
@@ -393,6 +434,7 @@ fn cluster_tabs(
         Some(ClusterViewShellTab::Textures),
         Some(ClusterViewShellTab::Worlds),
         show_datapacks.then_some(ClusterViewShellTab::DataPacks),
+        show_litematica.then_some(ClusterViewShellTab::Litematica),
         Some(ClusterViewShellTab::Settings),
         show_game_log.then_some(ClusterViewShellTab::GameLog),
     ];
@@ -400,6 +442,9 @@ fn cluster_tabs(
     let tab_items = tabs.into_iter().flatten().map(|tab| {
         let route = tab.route(cluster_id);
         let mut item = TabItem::new(tab.label(), tab == active);
+        if matches!(tab, ClusterViewShellTab::GameLog | ClusterViewShellTab::Litematica) {
+            item = item.accent(colors::brand());
+        }
         if let Some(route) = route {
             item = item.on_press(move |_| {
                 let _ = RouterContext::get().push(route.clone());
@@ -428,7 +473,7 @@ fn cluster_tabs(
                 .width(Size::auto())
                 .height(Size::fill())
                 .spacing(22.)
-                .font_size(13.)
+                .font_size(text_size(13.))
                 .tabs(tab_items),
         )
 }

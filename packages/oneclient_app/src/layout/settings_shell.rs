@@ -17,7 +17,7 @@ use crate::components::{
 use crate::hooks::{latest_changelog_version, use_changelog, use_settings_snapshot};
 use crate::i18n::{t, tf};
 use crate::routes::Route;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::use_dispatch;
 
 const SIDEBAR_WIDTH_PX: f32 = 225.;
@@ -46,245 +46,28 @@ pub(crate) fn set_pending_setting_focus(id: &'static str) {
 }
 
 #[derive(Clone)]
-struct SearchItem {
-    id: &'static str,
-    icon: IconType,
-    title: &'static str,
-    description: &'static str,
-    keywords: &'static [&'static str],
-    route: Route,
+pub(crate) struct SearchItem {
+    pub id: &'static str,
+    pub icon: IconType,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub keywords: &'static [&'static str],
+    pub route: Route,
 }
 
-// TODO Replace this with inventory crate or something
+inventory::collect!(SearchItem);
+
 fn search_index() -> Vec<SearchItem> {
-    vec![
-        SearchItem {
-            id: "launcher.discord_rpc",
-            icon: IconType::Link03,
-            title: t("oneclient.settings.launcher.discord_rpc.title"),
-            description: t("oneclient.settings.launcher.discord_rpc.description"),
-            keywords: &["discord", "rpc", "rich presence"],
-            route: Route::SettingsLauncher {},
-        },
-        SearchItem {
-            id: "launcher.folder",
-            icon: IconType::Folder,
-            title: t("oneclient.settings.launcher.data_folder.title"),
-            description: t("oneclient.layout.search.launcher.folder.description"),
-            keywords: &[
-                "data dir",
-                "directory",
-                "folder",
-                "open",
-                "move",
-                "change",
-                "relocate",
-                "location",
-                "drive",
-                "disk",
-            ],
-            route: Route::SettingsLauncher {},
-        },
-        SearchItem {
-            id: "appearance.accent_color",
-            icon: IconType::PaintPour,
-            title: t("oneclient.settings.appearance.accent_color.title"),
-            description: t("oneclient.layout.search.appearance.accent_color.description"),
-            keywords: &["theme", "accent", "color", "brand"],
-            route: Route::SettingsAppearance {},
-        },
-        SearchItem {
-            id: "appearance.custom_theme",
-            icon: IconType::Colors,
-            title: t("oneclient.settings.appearance.custom_theme.title"),
-            description: t("oneclient.layout.search.appearance.custom_theme.description"),
-            keywords: &["theme", "custom", "import", "export"],
-            route: Route::SettingsAppearance {},
-        },
-        SearchItem {
-            id: "appearance.parallax_background",
-            icon: IconType::Eye,
-            title: t("oneclient.settings.appearance.parallax_background.title"),
-            description: t("oneclient.layout.search.appearance.parallax_background.description"),
-            keywords: &["background", "parallax", "motion"],
-            route: Route::SettingsAppearance {},
-        },
-        SearchItem {
-            id: "appearance.animations",
-            icon: IconType::Play,
-            title: t("oneclient.settings.appearance.animations.title"),
-            description: t("oneclient.layout.search.appearance.animations.description"),
-            keywords: &["reduce motion", "animations", "effects"],
-            route: Route::SettingsAppearance {},
-        },
-        SearchItem {
-            id: "apis.modrinth_key",
-            icon: IconType::Key01,
-            title: t("oneclient.layout.search.apis.modrinth_key.title"),
-            description: t("oneclient.settings.apis.modrinth_key.description"),
-            keywords: &["modrinth", "token", "api key", "pat"],
-            route: Route::SettingsApis {},
-        },
-        SearchItem {
-            id: "apis.curseforge_key",
-            icon: IconType::Key01,
-            title: t("oneclient.layout.search.apis.curseforge_key.title"),
-            description: t("oneclient.settings.apis.curseforge_key.description"),
-            keywords: &["curseforge", "api key"],
-            route: Route::SettingsApis {},
-        },
-        SearchItem {
-            id: "apis.custom_endpoint",
-            icon: IconType::Globe01,
-            title: t("oneclient.settings.apis.custom_endpoint.title"),
-            description: t("oneclient.settings.apis.custom_endpoint.description"),
-            keywords: &["endpoint", "api", "backend", "url"],
-            route: Route::SettingsApis {},
-        },
-        SearchItem {
-            id: "minecraft.force_fullscreen",
-            icon: IconType::Maximize01,
-            title: t("oneclient.settings.minecraft.force_fullscreen.title"),
-            description: t("oneclient.settings.minecraft.force_fullscreen.description"),
-            keywords: &["fullscreen", "window"],
-            route: Route::SettingsMinecraft {},
-        },
-        SearchItem {
-            id: "minecraft.resolution",
-            icon: IconType::LayoutTop,
-            title: t("oneclient.settings.minecraft.resolution.title"),
-            description: t("oneclient.settings.minecraft.resolution.description"),
-            keywords: &["width", "height", "window size", "resolution"],
-            route: Route::SettingsMinecraft {},
-        },
-        SearchItem {
-            id: "minecraft.memory",
-            icon: IconType::Database01,
-            title: t("oneclient.settings.minecraft.memory.title"),
-            description: t("oneclient.layout.search.minecraft.memory.description"),
-            keywords: &["ram", "memory", "heap", "xmx"],
-            route: Route::SettingsMinecraft {},
-        },
-        SearchItem {
-            id: "minecraft.pre_launch",
-            icon: IconType::FilePlus02,
-            title: t("oneclient.settings.minecraft.pre_launch.title"),
-            description: t("oneclient.settings.minecraft.pre_launch.description"),
-            keywords: &["hook", "command", "pre launch", "prelaunch"],
-            route: Route::SettingsMinecraft {},
-        },
-        SearchItem {
-            id: "minecraft.wrapper",
-            icon: IconType::ParagraphWrap,
-            title: t("oneclient.settings.minecraft.wrapper.title"),
-            description: t("oneclient.settings.minecraft.wrapper.description"),
-            keywords: &["hook", "command", "wrapper", "gamescope"],
-            route: Route::SettingsMinecraft {},
-        },
-        SearchItem {
-            id: "minecraft.post_exit",
-            icon: IconType::FileX02,
-            title: t("oneclient.settings.minecraft.post_exit.title"),
-            description: t("oneclient.settings.minecraft.post_exit.description"),
-            keywords: &["hook", "command", "post exit", "postexit"],
-            route: Route::SettingsMinecraft {},
-        },
-        // Java routing only the page is not built from settings_row_focus yet
-        SearchItem {
-            id: "java.install",
-            icon: IconType::Download01,
-            title: t("oneclient.layout.search.java.install.title"),
-            description: t("oneclient.layout.search.java.install.description"),
-            keywords: &["java", "runtime", "temurin", "zulu", "install manager"],
-            route: Route::SettingsJava {},
-        },
-        SearchItem {
-            id: "java.add_folder",
-            icon: IconType::Folder,
-            title: t("oneclient.layout.search.java.add_folder.title"),
-            description: t("oneclient.layout.search.java.add_folder.description"),
-            keywords: &["java", "runtime", "custom", "folder", "path"],
-            route: Route::SettingsJava {},
-        },
-        SearchItem {
-            id: "storage.usage",
-            icon: IconType::Database01,
-            title: t("oneclient.layout.search.storage.usage.title"),
-            description: t("oneclient.layout.search.storage.usage.description"),
-            keywords: &["storage", "disk", "space", "size", "usage", "cache"],
-            route: Route::SettingsStorage {},
-        },
-        SearchItem {
-            id: "storage.cleanup",
-            icon: IconType::Trash01,
-            title: t("oneclient.layout.search.storage.cleanup.title"),
-            description: t("oneclient.layout.search.storage.cleanup.description"),
-            keywords: &[
-                "storage", "clean", "cleanup", "free", "space", "cache", "unused", "orphan",
-                "leftover",
-            ],
-            route: Route::SettingsStorage {},
-        },
-        SearchItem {
-            id: "language.select",
-            icon: IconType::Globe01,
-            title: t("oneclient.layout.settings.tab.language"),
-            description: t("oneclient.layout.search.language.select.description"),
-            keywords: &[
-                "language", "locale", "english", "spanish", "french", "german", "russian",
-                "japanese", "chinese",
-            ],
-            route: Route::SettingsLanguage {},
-        },
-        SearchItem {
-            id: "developer.compat_only",
-            icon: IconType::SearchMd,
-            title: t("oneclient.settings.developer.compat_only.title"),
-            description: t("oneclient.layout.search.developer.compat_only.description"),
-            keywords: &["browser", "compat", "filter"],
-            route: Route::SettingsDeveloper {},
-        },
-        SearchItem {
-            id: "developer.log_debug",
-            icon: IconType::Terminal,
-            title: t("oneclient.settings.developer.log_debug.title"),
-            description: t("oneclient.layout.search.developer.log_debug.description"),
-            keywords: &["debug", "logs", "logging"],
-            route: Route::SettingsDeveloper {},
-        },
-        SearchItem {
-            id: "developer.show_dev",
-            icon: IconType::CodeSnippet02,
-            title: t("oneclient.layout.search.developer.show_dev.title"),
-            description: t("oneclient.layout.search.developer.show_dev.description"),
-            keywords: &["devtools", "developer", "debug"],
-            route: Route::SettingsDeveloper {},
-        },
-        SearchItem {
-            id: "developer.debug_page",
-            icon: IconType::CodeSnippet02,
-            title: t("oneclient.settings.developer.debug_page.title"),
-            description: t("oneclient.layout.search.developer.debug_page.description"),
-            keywords: &["debug", "page"],
-            route: Route::SettingsDeveloper {},
-        },
-        SearchItem {
-            id: "nav.accounts",
-            icon: IconType::Users01,
-            title: t("oneclient.layout.settings.tab.accounts"),
-            description: t("oneclient.layout.search.nav.accounts.description"),
-            keywords: &["account", "login", "microsoft", "msa"],
-            route: Route::SettingsAccounts {},
-        },
-        SearchItem {
-            id: "nav.changelog",
-            icon: IconType::RefreshCcw02,
-            title: t("oneclient.layout.settings.tab.changelog"),
-            description: t("oneclient.layout.search.nav.changelog.description"),
-            keywords: &["changelog", "release notes", "updates"],
-            route: Route::SettingsChangelog {},
-        },
-    ]
+    let mut items: Vec<SearchItem> = inventory::iter::<SearchItem>
+        .into_iter()
+        .map(|item| SearchItem {
+            title: t(item.title),
+            description: t(item.description),
+            ..item.clone()
+        })
+        .collect();
+    items.sort_by_key(|item| item.id);
+    items
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -491,7 +274,7 @@ fn content_header(title: String, search: State<String>, mut width: State<f32>) -
         .child(
             label()
                 .text(title)
-                .font_size(30.)
+                .font_size(text_size(30.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .max_lines(1)
                 .width(Size::flex(1.0))
@@ -507,36 +290,18 @@ fn search_width_for(header_width: f32) -> f32 {
     (header_width * 0.45).clamp(SEARCH_MIN_WIDTH_PX, SEARCH_WIDTH_PX)
 }
 
-fn search_box(mut search: State<String>, width: f32) -> impl IntoElement {
-    let has_query = !search.read().trim().is_empty();
-    let base = TextInput::new(search)
+fn search_box(search: State<String>, width: f32) -> impl IntoElement {
+    TextInput::new(search)
+        .search()
         .placeholder(t("oneclient.layout.settings.search.placeholder"))
         .width(Size::px(width))
+        .clearable()
         .leading(
             Icon::new(IconType::SearchMd)
                 .size(16.)
                 .color(colors::fg_secondary())
                 .into_element(),
-        );
-
-    if !has_query {
-        return base;
-    }
-
-    base.trailing(
-        rect()
-            .padding(Gaps::new_symmetric(2., 2.))
-            .corner_radius(CornerRadius::new_all(6.))
-            .background(Color::TRANSPARENT)
-            .cursor(CursorIcon::Pointer)
-            .on_press(move |_| search.set(String::new()))
-            .child(
-                Icon::new(IconType::XClose)
-                    .size(16.)
-                    .color(colors::fg_secondary()),
-            )
-            .into_element(),
-    )
+        )
 }
 
 /// A title hit outranks a keyword or description hit however well those scored
@@ -572,12 +337,12 @@ fn search_results(query: &SearchQuery, mut search: State<String>) -> Vec<Element
             rect()
                 .width(Size::fill())
                 .padding(Gaps::new_symmetric(10., 14.))
-                .corner_radius(CornerRadius::new_all(12.))
+                .corner_radius(rounded(12.))
                 .background(colors::page_elevated())
                 .child(
                     label()
                         .text(t("oneclient.layout.settings.search.empty"))
-                        .font_size(12.)
+                        .font_size(text_size(12.))
                         .color(colors::fg_secondary()),
                 )
                 .into_element(),
@@ -591,7 +356,7 @@ fn search_results(query: &SearchQuery, mut search: State<String>) -> Vec<Element
             .child(
                 label()
                     .text(t("oneclient.layout.settings.search.results"))
-                    .font_size(11.)
+                    .font_size(text_size(11.))
                     .font_weight(FontWeight::MEDIUM)
                     .color(colors::fg_secondary()),
             )
@@ -611,7 +376,7 @@ fn search_results(query: &SearchQuery, mut search: State<String>) -> Vec<Element
                 .cross_align(Alignment::Center)
                 .spacing(12.)
                 .padding(Gaps::new_symmetric(12., 16.))
-                .corner_radius(CornerRadius::new_all(12.))
+                .corner_radius(rounded(12.))
                 .background(colors::page_elevated())
                 .cursor(CursorIcon::Pointer)
                 .on_press(move |_| {
@@ -628,14 +393,14 @@ fn search_results(query: &SearchQuery, mut search: State<String>) -> Vec<Element
                         .child(
                             label()
                                 .text(title)
-                                .font_size(14.)
+                                .font_size(text_size(14.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .color(colors::fg_primary()),
                         )
                         .child(
                             label()
                                 .text(desc)
-                                .font_size(11.)
+                                .font_size(text_size(11.))
                                 .max_lines(2)
                                 .color(colors::fg_secondary()),
                         ),
@@ -685,7 +450,7 @@ fn sidebar(active: SettingsTab, changelog_unread: bool) -> impl IntoElement {
                             rect().padding(Gaps::new(0., 0., 2., 6.)).child(
                                 label()
                                     .text(group.label)
-                                    .font_size(11.)
+                                    .font_size(text_size(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .color(colors::fg_secondary()),
                             ),
@@ -744,14 +509,7 @@ impl Component for SidebarInfo {
         );
 
         let items: [Cow<'static, str>; 4] = [
-            Cow::Borrowed(concat!(
-                "OneClient v",
-                env!("CARGO_PKG_VERSION"),
-                cfg_select! {
-                    debug_assertions => " (debug)",
-                    _ => " (release)"
-                }
-            )),
+            Cow::Borrowed(oneclient_common::constants::LAUNCHER_LABEL),
             Cow::Owned(self.kernel_version.clone()),
             Cow::Owned(self.cpu_kind.clone()),
             Cow::Owned(tf("oneclient.layout.settings.info.ram", &[&self.ram_mb])),
@@ -788,7 +546,7 @@ impl Component for SidebarInfo {
                 .vertical()
                 .width(Size::fill())
                 .spacing(4.)
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .padding(Gaps::new(15., 0., 0., 0.))
                 .color(colors::fg_secondary())
                 .children(
@@ -838,7 +596,7 @@ impl Component for SidebarItem {
             .cross_align(Alignment::Center)
             .spacing(10.)
             .padding(Gaps::new_symmetric(0., 12.))
-            .corner_radius(CornerRadius::new_all(7.))
+            .corner_radius(rounded(7.))
             .background(background)
             .a11y_id(a11y_id)
             .a11y_focusable(true)
@@ -871,7 +629,7 @@ impl Component for SidebarItem {
                     .child(
                         label()
                             .text(tab.label())
-                            .font_size(14.)
+                            .font_size(text_size(14.))
                             .color(colors::fg_primary()),
                     )
                     .maybe_child(has_dot.then(notification_dot)),
@@ -883,6 +641,27 @@ fn notification_dot() -> impl IntoElement {
     rect()
         .width(Size::px(4.))
         .height(Size::px(4.))
-        .corner_radius(CornerRadius::new_all(2.))
+        .corner_radius(rounded(2.))
         .background(colors::brand())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_entries_have_unique_ids_and_known_keys() {
+        let mut ids = std::collections::HashSet::new();
+        for item in inventory::iter::<SearchItem> {
+            assert!(ids.insert(item.id), "duplicate search id {}", item.id);
+            for key in [item.title, item.description] {
+                assert!(
+                    crate::i18n::EN_US.contains_key(key),
+                    "{} uses missing key {key}",
+                    item.id
+                );
+            }
+        }
+        assert!(!ids.is_empty());
+    }
 }

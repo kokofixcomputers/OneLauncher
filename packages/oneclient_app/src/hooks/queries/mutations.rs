@@ -1,17 +1,18 @@
 use freya::query::{Mutation, MutationCapability, QueriesStorage, UseMutation, use_mutation};
-use oneclient_common::domain::GameLoader;
+use oneclient_common::domain::{ContentType, GameLoader};
 use oneclient_content::packages::LiveSync;
-use oneclient_core::BundleArchive;
-use oneclient_db::models::{ClusterId, ClusterKind, OverrideType};
-use std::collections::HashSet;
+use oneclient_core::clusters::Cluster;
+use oneclient_db::models::{ClusterId, ClusterKind};
 use std::path::PathBuf;
 
 use super::bundles::{
-    BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery, ImportedModpacksQuery,
-    ModpackSourcesQuery,
+    AvailableBundlesQuery, BundleOverridesQuery, BundleUpdatesQuery, BundlesWithStatusQuery,
+    ImportedModpacksQuery, ModpackSourcesQuery,
 };
-use super::cluster_content::{ClusterContentQuery, MigratableRoutesQuery, ShadowedModsQuery};
-use super::clusters::ListClustersQuery;
+use super::cluster_content::{
+    ClusterContentQuery, FolderPacksQuery, MigratableRoutesQuery, ShadowedModsQuery,
+};
+use super::clusters::{ListClustersQuery, SharedGroupsQuery};
 use super::package_updates::PackageUpdatesQuery;
 use super::settings_profiles::{
     ClusterProfileQuery, ClusterSettingsQuery, GameProfileQuery, ListNamedProfilesQuery,
@@ -37,6 +38,11 @@ pub async fn invalidate_cluster_queries() {
     )
     .await;
     timed(
+        "folder_packs",
+        QueriesStorage::<FolderPacksQuery>::invalidate_all(),
+    )
+    .await;
+    timed(
         "shadowed_mods",
         QueriesStorage::<ShadowedModsQuery>::invalidate_all(),
     )
@@ -57,6 +63,11 @@ pub async fn invalidate_cluster_queries() {
     )
     .await;
     timed(
+        "shared_groups",
+        QueriesStorage::<SharedGroupsQuery>::invalidate_all(),
+    )
+    .await;
+    timed(
         "clusters",
         QueriesStorage::<ListClustersQuery>::invalidate_all(),
     )
@@ -64,6 +75,11 @@ pub async fn invalidate_cluster_queries() {
     timed(
         "bundle_updates",
         QueriesStorage::<BundleUpdatesQuery>::invalidate_all(),
+    )
+    .await;
+    timed(
+        "available_bundles",
+        QueriesStorage::<AvailableBundlesQuery>::invalidate_all(),
     )
     .await;
     timed(
@@ -92,6 +108,7 @@ pub async fn invalidate_cluster_queries() {
 /// Split out of [`invalidate_cluster_queries`] so an install can wait for just
 /// this before dropping its busy flag
 pub async fn invalidate_cluster_content_queries() {
+    crate::hooks::cloud_sync_signal(crate::hooks::CloudSignal::Changed(None));
     QueriesStorage::<ClusterContentQuery>::invalidate_all().await;
     QueriesStorage::<MigratableRoutesQuery>::invalidate_all().await;
 }
@@ -123,6 +140,18 @@ async fn invalidate_enabled_flag_queries() {
     .await;
 }
 
+pub async fn invalidate_after_cli() {
+    invalidate_cluster_queries().await;
+    invalidate_profile_queries().await;
+    super::java::invalidate_java_queries().await;
+    super::logs::invalidate_logs_queries().await;
+    super::screenshots::invalidate_screenshots_queries().await;
+    super::storage::invalidate_storage_queries().await;
+    super::storage::invalidate_leftovers_queries().await;
+    super::worlds::invalidate_all_world_queries().await;
+    super::auth::invalidate_auth_queries(None).await;
+}
+
 pub async fn invalidate_profile_queries() {
     QueriesStorage::<ListNamedProfilesQuery>::invalidate_all().await;
     QueriesStorage::<GameProfileQuery>::invalidate_all().await;
@@ -131,34 +160,69 @@ pub async fn invalidate_profile_queries() {
     QueriesStorage::<ListClustersQuery>::invalidate_all().await;
 }
 
-fn bundle_selection_overrides(
-    archives: &[BundleArchive],
-    selected: &[String],
-) -> Vec<(String, String, OverrideType)> {
-    let taken = |archive: &BundleArchive| selected.contains(&archive.manifest.name);
+pub(crate) async fn take_bundles(
+    actions: &crate::hooks::Actions,
+    state: &std::sync::Arc<oneclient_core::LauncherState>,
+    cluster_id: ClusterId,
+    name: &str,
+    bundles: &[String],
+) {
+    if bundles.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    let bundles = bundles.to_vec();
+    let failure = crate::launcher::off_ui(async move {
+        turn_on_bundles(&state, cluster_id, Some(&bundles)).await
+    })
+    .await;
+    if let Some(reason) = failure {
+        actions
+            .notify(tf("oneclient.mutations.take_bundles_failed", &[&name]))
+            .body(reason)
+            .error()
+            .send();
+    }
+}
 
-    let mut kept: HashSet<String> = HashSet::new();
-    for archive in archives.iter().filter(|archive| taken(archive)) {
-        for file in archive.manifest.files.iter().filter(|file| file.enabled) {
-            kept.insert(file.kind.package_id());
+pub(crate) async fn turn_on_bundles(
+    state: &std::sync::Arc<oneclient_core::LauncherState>,
+    cluster_id: ClusterId,
+    selected: Option<&[String]>,
+) -> Option<String> {
+    match state.clusters.set_takes_bundles(cluster_id).await {
+        Ok(cluster) => {
+            let failure = set_up_bundles(state, &cluster, selected).await;
+            oneclient_content::modpacks::recheck_duplicates(
+                cluster_id,
+                oneclient_content::modpacks::MODPACK_BUNDLE_NAME,
+                &state.services.content(),
+            )
+            .await;
+            failure
+        }
+        Err(err) => {
+            tracing::warn!(cluster_id, error = %err, "could not turn on bundles for the instance");
+            Some(err.to_string())
         }
     }
+}
 
-    let mut overrides = Vec::new();
-    for archive in archives.iter().filter(|archive| !taken(archive)) {
-        for file in archive.manifest.files.iter().filter(|file| file.enabled) {
-            let package_id = file.kind.package_id();
-            if kept.contains(&package_id) {
-                continue;
-            }
-            overrides.push((
-                archive.manifest.name.clone(),
-                package_id,
-                OverrideType::Removed,
-            ));
-        }
-    }
-    overrides
+async fn set_up_bundles(
+    state: &std::sync::Arc<oneclient_core::LauncherState>,
+    cluster: &oneclient_core::clusters::Cluster,
+    selected: Option<&[String]>,
+) -> Option<String> {
+    let session = oneclient_events::GroupedProgressSession::start(
+        &state.services.events,
+        tf("oneclient.mutations.setting_up", &[&cluster.name]),
+    );
+    let selected: Option<std::collections::HashSet<String>> =
+        selected.map(|selected| selected.iter().cloned().collect());
+    let failure =
+        oneclient_core::clusters::set_up_bundles(state, cluster, selected.as_ref(), &session).await;
+    session.finish();
+    failure
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -179,6 +243,18 @@ pub enum ClusterAction {
         cluster_id: ClusterId,
         hash: String,
     },
+    SetFolderPackEnabled {
+        cluster_id: ClusterId,
+        content_type: ContentType,
+        name: String,
+        enabled: bool,
+    },
+    RemoveFolderPack {
+        cluster_id: ClusterId,
+        content_type: ContentType,
+        name: String,
+        enabled: bool,
+    },
     DeleteBundledArtifact {
         cluster_id: ClusterId,
         hash: String,
@@ -192,9 +268,24 @@ pub enum ClusterAction {
         /// writes `Enabled` / `Disabled`
         manifest_default: bool,
     },
-    SetDedicatedDir {
+    SetBundlePackageRemoved {
         cluster_id: ClusterId,
-        dedicated: bool,
+        bundle_name: String,
+        package_id: String,
+        hash: Option<String>,
+        removed: bool,
+    },
+    SetDirTarget {
+        cluster_id: ClusterId,
+        target: oneclient_core::clusters::DirTarget,
+        create: bool,
+    },
+    DeleteSharedGroup {
+        name: String,
+    },
+    SetSharedPacks {
+        cluster_id: ClusterId,
+        enabled: bool,
     },
     VerifyFiles {
         cluster_id: ClusterId,
@@ -209,7 +300,9 @@ pub enum ClusterAction {
         tags: Vec<String>,
         cover_source: Option<PathBuf>,
         bundles: Option<Vec<String>>,
+        require_bundles: bool,
         dedicated: bool,
+        shared_group: Option<String>,
     },
     UpdateInstance {
         cluster_id: ClusterId,
@@ -222,18 +315,29 @@ pub enum ClusterAction {
     DeleteInstance {
         cluster_id: ClusterId,
     },
+    DuplicateInstance {
+        cluster_id: ClusterId,
+    },
     ResetInstance {
         cluster_id: ClusterId,
     },
     Batch(Vec<ClusterAction>),
 }
 
+impl ClusterMutation {
+    pub async fn run_detached(action: ClusterAction) -> Result<Option<ClusterId>, String> {
+        let result = Self.run(&action).await;
+        Self.on_settled(&action, &result).await;
+        result
+    }
+}
+
 impl MutationCapability for ClusterMutation {
-    type Ok = ();
+    type Ok = Option<ClusterId>;
     type Err = String;
     type Keys = ClusterAction;
 
-    async fn run(&self, keys: &ClusterAction) -> Result<(), String> {
+    async fn run(&self, keys: &ClusterAction) -> Result<Option<ClusterId>, String> {
         if let ClusterAction::Batch(actions) = keys {
             let mut errors = Vec::new();
             for action in actions {
@@ -242,7 +346,7 @@ impl MutationCapability for ClusterMutation {
                 }
             }
             return if errors.is_empty() {
-                Ok(())
+                Ok(None)
             } else {
                 Err(errors.join("\n"))
             };
@@ -260,7 +364,40 @@ impl MutationCapability for ClusterMutation {
                     .send();
             }
         };
+        let mut created = None;
         let result = match keys {
+            ClusterAction::SetArtifactEnabled { cluster_id, .. }
+            | ClusterAction::RemoveArtifact { cluster_id, .. }
+            | ClusterAction::RemoveBundlePackageFromDisk { cluster_id, .. }
+            | ClusterAction::DeleteBundledArtifact { cluster_id, .. }
+            | ClusterAction::SetBundlePackageEnabled { cluster_id, .. }
+            | ClusterAction::SetBundlePackageRemoved { cluster_id, .. }
+            | ClusterAction::SetDirTarget { cluster_id, .. }
+            | ClusterAction::VerifyFiles { cluster_id }
+            | ClusterAction::DeleteInstance { cluster_id }
+            | ClusterAction::DuplicateInstance { cluster_id }
+            | ClusterAction::ResetInstance { cluster_id }
+                if crate::hooks::update_check_running(*cluster_id) =>
+            {
+                Err(oneclient_content::ContentError::InvalidData {
+                    reason: t("oneclient.mutations.blocked.update_check").to_string(),
+                })
+            }
+            ClusterAction::SetArtifactEnabled { cluster_id, .. }
+            | ClusterAction::RemoveArtifact { cluster_id, .. }
+            | ClusterAction::RemoveBundlePackageFromDisk { cluster_id, .. }
+            | ClusterAction::SetFolderPackEnabled { cluster_id, .. }
+            | ClusterAction::RemoveFolderPack { cluster_id, .. }
+            | ClusterAction::DeleteBundledArtifact { cluster_id, .. }
+            | ClusterAction::SetBundlePackageEnabled { cluster_id, .. }
+            | ClusterAction::SetBundlePackageRemoved { cluster_id, .. }
+            | ClusterAction::SetSharedPacks { cluster_id, .. }
+                if oneclient_core::clusters::is_resetting(*cluster_id) =>
+            {
+                Err(oneclient_content::ContentError::InvalidData {
+                    reason: t("oneclient.mutations.blocked.reset_before_content").to_string(),
+                })
+            }
             ClusterAction::SetArtifactEnabled {
                 cluster_id,
                 hash,
@@ -270,6 +407,44 @@ impl MutationCapability for ClusterMutation {
                 .map(|live| notify_deferred(live, *cluster_id)),
             ClusterAction::RemoveArtifact { cluster_id, hash } => {
                 oneclient_core::delete_artifact(*cluster_id, hash, content).await
+            }
+            ClusterAction::SetFolderPackEnabled {
+                cluster_id,
+                content_type,
+                name,
+                enabled,
+            } => {
+                let launcher = state.clone();
+                folder_pack_op(&state, *cluster_id, |cluster| async move {
+                    oneclient_core::game::set_folder_pack_enabled(
+                        &launcher.services,
+                        &cluster,
+                        *content_type,
+                        name,
+                        *enabled,
+                    )
+                    .await
+                })
+                .await
+            }
+            ClusterAction::RemoveFolderPack {
+                cluster_id,
+                content_type,
+                name,
+                enabled,
+            } => {
+                let launcher = state.clone();
+                folder_pack_op(&state, *cluster_id, |cluster| async move {
+                    oneclient_core::game::remove_folder_pack(
+                        &launcher.services,
+                        &cluster,
+                        *content_type,
+                        name,
+                        *enabled,
+                    )
+                    .await
+                })
+                .await
             }
             ClusterAction::RemoveBundlePackageFromDisk { cluster_id, hash } => {
                 oneclient_core::remove_artifact_from_cluster(*cluster_id, hash, false, content)
@@ -302,67 +477,102 @@ impl MutationCapability for ClusterMutation {
                 )
                 .await
             }
-            ClusterAction::SetDedicatedDir { cluster_id, .. }
+            ClusterAction::SetBundlePackageRemoved {
+                cluster_id,
+                bundle_name,
+                package_id,
+                hash,
+                removed,
+            } => {
+                async {
+                    let live = oneclient_core::set_bundle_package_removed(
+                        *cluster_id,
+                        bundle_name,
+                        package_id,
+                        hash.as_deref(),
+                        *removed,
+                        content,
+                    )
+                    .await?;
+                    notify_deferred(live, *cluster_id);
+                    // A deleted mod has no files left, so a restore downloads it again now
+                    if !*removed {
+                        oneclient_content::bundles::install_cluster_bundles(
+                            *cluster_id,
+                            state.bundles.as_ref(),
+                            None,
+                            content,
+                            None,
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                }
+                .await
+            }
+            ClusterAction::SetDirTarget { cluster_id, .. }
                 if state.games.is_syncing(*cluster_id) =>
             {
                 Err(oneclient_content::ContentError::InvalidData {
                     reason: t("oneclient.mutations.blocked.sync_before_folder").to_string(),
                 })
             }
-            ClusterAction::SetDedicatedDir {
+            ClusterAction::SetDirTarget {
                 cluster_id,
-                dedicated,
+                target,
+                create,
             } => {
                 // Switching moves the instance's files, which a reset is moving too
                 if oneclient_core::clusters::is_resetting(*cluster_id) {
                     Err(oneclient_content::ContentError::InvalidData {
                         reason: t("oneclient.mutations.blocked.reset_before_folder").to_string(),
                     })
-                } else if oneclient_core::clusters::has_imported_modpacks(&state, *cluster_id).await {
+                } else if crate::hooks::modpack_job_running(*cluster_id) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.modpack_folder").to_string(),
+                    })
+                } else if oneclient_core::clusters::has_imported_modpacks(&state, *cluster_id).await
+                {
                     Err(oneclient_content::ContentError::InvalidData {
                         reason: t("oneclient.mutations.blocked.modpacks_before_folder").to_string(),
                     })
                 } else {
-                    let switching = state
-                        .clusters
-                        .get(*cluster_id)
-                        .await
-                        .is_ok_and(|cluster| cluster.uses_dedicated_dir() != *dedicated);
-                    let mut result = state
-                        .clusters
-                        .set_dedicated_dir(
-                            *cluster_id,
-                            *dedicated,
-                            state.games.is_active(*cluster_id),
-                        )
-                        .await
-                        .map_err(|err| err.to_string());
-                    if result.is_ok()
-                        && switching
-                        && let Ok(cluster) = state.clusters.get(*cluster_id).await
-                    {
-                        if !*dedicated {
-                            oneclient_core::game::join_shared_folder(&state.services, &cluster)
-                                .await;
-                        } else if let Ok(dir) = cluster.dir()
-                            && let Err(err) = oneclient_core::game::leave_shared_folder(
-                                &state.services,
-                                &cluster,
-                                &dir,
-                            )
-                            .await
-                        {
-                            state
-                                .clusters
-                                .set_dedicated_dir(*cluster_id, false, false)
-                                .await
-                                .ok();
-                            result = Err(err.to_string());
+                    oneclient_core::game::switch_game_folder(
+                        &state,
+                        *cluster_id,
+                        target.clone(),
+                        *create,
+                    )
+                    .await
+                    .map_err(|err| {
+                        oneclient_content::ContentError::InvalidData {
+                            reason: err.to_string(),
                         }
-                    }
-                    result.map_err(|reason| oneclient_content::ContentError::InvalidData { reason })
+                    })
                 }
             }
+            ClusterAction::DeleteSharedGroup { .. } if state.games.any_syncing() => {
+                Err(oneclient_content::ContentError::InvalidData {
+                    reason: t("oneclient.mutations.blocked.sync_delete_folder").to_string(),
+                })
+            }
+            ClusterAction::DeleteSharedGroup { name } => state
+                .clusters
+                .delete_shared_group(name)
+                .await
+                .map_err(|err| oneclient_content::ContentError::InvalidData {
+                    reason: err.to_string(),
+                }),
+            ClusterAction::SetSharedPacks {
+                cluster_id,
+                enabled,
+            } => state
+                .clusters
+                .set_shared_packs(*cluster_id, *enabled)
+                .await
+                .map_err(|err| oneclient_content::ContentError::InvalidData {
+                    reason: err.to_string(),
+                }),
             ClusterAction::VerifyFiles { cluster_id } => {
                 // Reports its own outcome not the generic failure toast a
                 // verify that finds nothing wrong is still a useful result
@@ -399,7 +609,9 @@ impl MutationCapability for ClusterMutation {
                 tags,
                 cover_source,
                 bundles,
+                require_bundles,
                 dedicated,
+                shared_group,
             } => {
                 let global = state.settings.read().global_game_settings.clone();
                 let mut options = oneclient_core::clusters::CreateClusterOptions::new(
@@ -416,14 +628,39 @@ impl MutationCapability for ClusterMutation {
                 match state.clusters.create(&global, options).await {
                     Ok(cluster) => {
                         if *dedicated
-                            && let Err(err) =
-                                state.clusters.set_dedicated_dir(cluster.id, true, false).await
+                            && let Err(err) = state
+                                .clusters
+                                .set_dedicated_dir(cluster.id, true, false)
+                                .await
                         {
                             tracing::warn!(cluster_id = cluster.id, error = %err, "failed to give the new instance a dedicated directory");
                             services
                                 .events
                                 .notify(t("oneclient.mutations.dedicated_dir_failed.title"))
                                 .body(tf("oneclient.mutations.dedicated_dir_failed.body", &[&err]))
+                                .error()
+                                .send();
+                        }
+                        if let Some(group) = shared_group
+                            && let Err(err) = state
+                                .clusters
+                                .set_dir_target(
+                                    cluster.id,
+                                    &oneclient_core::clusters::DirTarget::Shared(Some(
+                                        group.clone(),
+                                    )),
+                                    false,
+                                )
+                                .await
+                        {
+                            tracing::warn!(cluster_id = cluster.id, error = %err, "failed to put the new instance in its shared folder");
+                            services
+                                .events
+                                .notify(tf(
+                                    "oneclient.mutations.shared_group_failed.title",
+                                    &[group],
+                                ))
+                                .body(tf("oneclient.mutations.shared_group_failed.body", &[&err]))
                                 .error()
                                 .send();
                         }
@@ -439,66 +676,32 @@ impl MutationCapability for ClusterMutation {
                             tracing::warn!(cluster_id = cluster.id, error = %err, "failed to store the instance cover");
                         }
 
-                        if cluster.uses_bundles() {
-                            if let Some(selected) = bundles {
-                                let archives = state
-                                    .bundles
-                                    .archives_for(content, &cluster.mc_version, cluster.mc_loader)
-                                    .await
-                                    .unwrap_or_default();
-                                let overrides = bundle_selection_overrides(&archives, selected);
-                                if let Err(err) = oneclient_core::set_bundle_package_overrides(
-                                    cluster.id, &overrides, content,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(cluster_id = cluster.id, error = %err, "failed to record the bundle choices for the new instance");
+                        let bundle_failure = if cluster.uses_bundles() {
+                            set_up_bundles(&state, &cluster, bundles.as_deref()).await
+                        } else {
+                            None
+                        };
+                        match bundle_failure.filter(|_| *require_bundles) {
+                            Some(reason) => {
+                                match state.clusters.delete(cluster.id, true).await {
+                                    Ok(_) => {
+                                        crate::hooks::forget_deleted_cluster(&state, cluster.id)
+                                            .await;
+                                        services
+                                            .events
+                                            .signal(oneclient_events::Signal::ClustersChanged);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(cluster_id = cluster.id, error = %err, "failed to remove the instance whose bundles did not install");
+                                    }
                                 }
-                                let choices: Vec<_> = archives
-                                    .iter()
-                                    .filter(|archive| !archive.manifest.enabled)
-                                    .map(|archive| {
-                                        let name = &archive.manifest.name;
-                                        (name.clone(), selected.contains(name))
-                                    })
-                                    .collect();
-                                if let Err(err) = oneclient_content::bundles::set_bundle_choices(
-                                    cluster.id, &choices, content,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(cluster_id = cluster.id, error = %err, "failed to record the bundle choices for the new instance");
-                                }
+                                Err(oneclient_content::ContentError::InvalidData { reason })
                             }
-
-                            let session = oneclient_events::GroupedProgressSession::start(
-                                &services.events,
-                                tf("oneclient.mutations.setting_up", &[&cluster.name]),
-                            );
-                            if let Err(err) = oneclient_content::bundles::install_cluster_bundles(
-                                cluster.id,
-                                state.bundles.as_ref(),
-                                Some(&session),
-                                content,
-                            )
-                            .await
-                            {
-                                tracing::warn!(cluster_id = cluster.id, error = %err, "failed to install bundle content for the new instance");
+                            None => {
+                                created = Some(cluster.id);
+                                Ok(())
                             }
-                            if let Err(err) = oneclient_core::apply_bundle_java_override(
-                                &state,
-                                cluster.id,
-                                true,
-                                true,
-                                Some(&session),
-                            )
-                            .await
-                            {
-                                tracing::warn!(cluster_id = cluster.id, error = %err, "failed to apply the bundle java override for the new instance");
-                            }
-                            session.finish();
                         }
-                        Ok(())
                     }
                     Err(err) => Err(oneclient_content::ContentError::InvalidData {
                         reason: err.to_string(),
@@ -553,7 +756,11 @@ impl MutationCapability for ClusterMutation {
                     })
             }
             ClusterAction::DeleteInstance { cluster_id } => {
-                if crate::hooks::modpack_job_running(*cluster_id) {
+                if oneclient_core::clusters::is_resetting(*cluster_id) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.reset_before_delete").to_string(),
+                    })
+                } else if crate::hooks::modpack_job_running(*cluster_id) {
                     Err(oneclient_content::ContentError::InvalidData {
                         reason: t("oneclient.mutations.blocked.modpack_before_delete").to_string(),
                     })
@@ -579,11 +786,102 @@ impl MutationCapability for ClusterMutation {
                             reason: err.to_string(),
                         });
                     if outcome.is_ok() {
+                        crate::hooks::forget_deleted_cluster(&state, *cluster_id).await;
                         services
                             .events
                             .signal(oneclient_events::Signal::ClustersChanged);
                     }
                     outcome
+                }
+            }
+            ClusterAction::DuplicateInstance { cluster_id } => {
+                let claim = oneclient_core::clusters::ResetClaim::take(*cluster_id);
+                if claim.is_none() {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.reset_before_duplicate").to_string(),
+                    })
+                } else if crate::hooks::modpack_job_running(*cluster_id) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.modpack_before_duplicate")
+                            .to_string(),
+                    })
+                } else if state.games.is_active(*cluster_id) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.game_before_duplicate").to_string(),
+                    })
+                } else if oneclient_core::clusters::reset_unfinished(&state, *cluster_id)
+                    .await
+                    .unwrap_or(false)
+                {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.reset_unfinished_before_duplicate")
+                            .to_string(),
+                    })
+                } else if state.games.is_syncing(*cluster_id) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.sync_before_duplicate").to_string(),
+                    })
+                } else if !matches!(
+                    oneclient_db::dao::cluster_bisect::is_active(&state.services.db, *cluster_id)
+                        .await,
+                    Ok(false)
+                ) {
+                    Err(oneclient_content::ContentError::InvalidData {
+                        reason: t("oneclient.mutations.blocked.bisect_before_duplicate")
+                            .to_string(),
+                    })
+                } else {
+                    let progress_id = uuid::Uuid::new_v4();
+                    let progress = services.events.clone();
+                    let (copier, id) = (state.clone(), *cluster_id);
+                    let outcome = crate::launcher::off_ui(async move {
+                        let _claim = claim;
+                        let clusters = copier.clusters.list().await?;
+                        let source = clusters
+                            .iter()
+                            .find(|c| c.id == id)
+                            .ok_or(oneclient_core::clusters::ClusterError::NotFound(id))?;
+                        let taken: Vec<&str> = clusters.iter().map(|c| c.name.as_str()).collect();
+                        let limit = source
+                            .linked_modpack_hash
+                            .is_none()
+                            .then_some(oneclient_cluster::naming::MAX_NAME_CHARS);
+                        let name = unique_copy_name(&source.name, &taken, limit);
+                        let label = tf("oneclient.mutations.duplicating", &[&source.name]);
+                        let cluster = copier
+                            .clusters
+                            .duplicate(id, &name, |done, total| {
+                                progress.progress(progress_id, label.clone(), done, total)
+                            })
+                            .await?;
+                        if let Ok(dir) = cluster.dir() {
+                            oneclient_content::packages::store::manifest::reassign(
+                                &dir, cluster.id,
+                            )
+                            .await;
+                        }
+                        Ok::<_, oneclient_core::clusters::ClusterError>(cluster)
+                    })
+                    .await;
+                    match outcome {
+                        Ok(cluster) => {
+                            created = Some(cluster.id);
+                            services.events.finish_progress(
+                                progress_id,
+                                t("oneclient.mutations.duplicated.title"),
+                                tf("oneclient.mutations.duplicated.body", &[&cluster.name]),
+                            );
+                            services
+                                .events
+                                .signal(oneclient_events::Signal::ClustersChanged);
+                        }
+                        Err(err) => services.events.fail_progress(
+                            progress_id,
+                            t("oneclient.mutations.action_failed"),
+                            err.to_string(),
+                        ),
+                    }
+                    Ok(())
                 }
             }
             ClusterAction::ResetInstance { cluster_id } => {
@@ -619,12 +917,9 @@ impl MutationCapability for ClusterMutation {
                             &state.services.events,
                             tf("oneclient.mutations.resetting", &[&name]),
                         );
-                        let result = oneclient_core::clusters::reset_cluster(
-                            &state,
-                            claim,
-                            Some(&session),
-                        )
-                        .await;
+                        let result =
+                            oneclient_core::clusters::reset_cluster(&state, claim, Some(&session))
+                                .await;
                         session.finish();
                         result
                     })
@@ -657,10 +952,10 @@ impl MutationCapability for ClusterMutation {
             ok = result.is_ok(),
             "cluster action ran"
         );
-        result.map_err(|e| e.to_string())
+        result.map(|()| created).map_err(|e| e.to_string())
     }
 
-    async fn on_settled(&self, keys: &ClusterAction, result: &Result<(), String>) {
+    async fn on_settled(&self, keys: &ClusterAction, result: &Result<Option<ClusterId>, String>) {
         if let Err(err) = result
             && let Ok(state) = crate::launcher::state()
         {
@@ -683,6 +978,80 @@ impl MutationCapability for ClusterMutation {
         } else {
             invalidate_cluster_queries().await;
         }
+    }
+}
+
+async fn folder_pack_op<F, Fut>(
+    state: &oneclient_core::LauncherState,
+    cluster_id: ClusterId,
+    op: F,
+) -> Result<(), oneclient_content::ContentError>
+where
+    F: FnOnce(Cluster) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    let invalid = |err: &dyn std::fmt::Display| oneclient_content::ContentError::InvalidData {
+        reason: err.to_string(),
+    };
+    let cluster = state
+        .clusters
+        .get(cluster_id)
+        .await
+        .map_err(|e| invalid(&e))?;
+    op(cluster).await.map_err(|e| invalid(&e))
+}
+
+fn unique_copy_name(base: &str, taken: &[&str], limit: Option<usize>) -> String {
+    let named = |n: usize, base: &str| {
+        if n == 1 {
+            tf("oneclient.cluster.settings.instance.copy_name", &[&base])
+        } else {
+            tf(
+                "oneclient.cluster.settings.instance.copy_name_numbered",
+                &[&base, &n],
+            )
+        }
+    };
+    (1..)
+        .map(|n| {
+            let over = limit.map_or(0, |max| named(n, base).chars().count().saturating_sub(max));
+            let kept: String = base
+                .chars()
+                .take(base.chars().count().saturating_sub(over))
+                .collect();
+            named(n, kept.trim_end())
+        })
+        .find(|name| !taken.iter().any(|t| t.eq_ignore_ascii_case(name)))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_copy_name;
+
+    #[test]
+    fn each_copy_of_an_instance_gets_its_own_name() {
+        assert_eq!(unique_copy_name("Foo", &["Foo"], Some(20)), "Foo (Copy)");
+        assert_eq!(
+            unique_copy_name("Foo", &["Foo", "Foo (Copy)"], Some(20)),
+            "Foo (Copy 2)"
+        );
+        assert_eq!(
+            unique_copy_name("Foo", &["Foo", "foo (copy)", "Foo (Copy 2)"], Some(20)),
+            "Foo (Copy 3)"
+        );
+        assert_eq!(
+            unique_copy_name("Hypixel Skyblock 1.8", &[], Some(20)),
+            "Hypixel Skybl (Copy)"
+        );
+        assert_eq!(
+            unique_copy_name("Hypixel Skyblock 1.8", &["Hypixel Skybl (Copy)"], Some(20)),
+            "Hypixel Sky (Copy 2)"
+        );
+        assert_eq!(
+            unique_copy_name("Hypixel Skyblock 1.8", &[], None),
+            "Hypixel Skyblock 1.8 (Copy)"
+        );
     }
 }
 

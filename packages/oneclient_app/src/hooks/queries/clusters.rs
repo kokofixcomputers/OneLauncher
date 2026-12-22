@@ -22,6 +22,27 @@ impl QueryCapability for ListClustersQuery {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SharedGroupsQuery;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SharedGroupsKeys;
+
+impl QueryCapability for SharedGroupsQuery {
+    type Ok = Vec<String>;
+    type Err = LauncherError;
+    type Keys = SharedGroupsKeys;
+
+    async fn run(&self, _keys: &Self::Keys) -> Result<Self::Ok, Self::Err> {
+        let state = crate::launcher::state()?;
+        Ok(state.clusters.list_shared_groups().await?)
+    }
+}
+
+pub fn use_shared_groups() -> UseQuery<SharedGroupsQuery> {
+    use_query(Query::new(SharedGroupsKeys, SharedGroupsQuery))
+}
+
 pub fn use_clusters() -> UseQuery<ListClustersQuery> {
     use_query(Query::new(ListClustersKeys, ListClustersQuery))
 }
@@ -49,4 +70,24 @@ impl QueryCapability for GraphicsBackendQuery {
 pub fn use_graphics_backend(game_dir: PathBuf) -> Option<GraphicsBackend> {
     let query = use_query(Query::new(game_dir, GraphicsBackendQuery));
     super::state::settled_or_loading(&query).flatten()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HasGameOptionsQuery;
+
+impl QueryCapability for HasGameOptionsQuery {
+    type Ok = bool;
+    type Err = LauncherError;
+    type Keys = PathBuf;
+
+    async fn run(&self, game_dir: &Self::Keys) -> Result<Self::Ok, Self::Err> {
+        Ok(polyio::try_exists(game_dir.join("options.txt"))
+            .await
+            .unwrap_or(false))
+    }
+}
+
+pub fn use_has_game_options(game_dir: PathBuf) -> bool {
+    let query = use_query(Query::new(game_dir, HasGameOptionsQuery));
+    super::state::settled_or_loading(&query).unwrap_or(false)
 }

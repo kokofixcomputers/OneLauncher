@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use freya::prelude::*;
 use oneclient_common::domain::GameLoader;
 use oneclient_content::packages::ProviderId;
-use oneclient_content::packages::types::SearchSort;
+use oneclient_content::packages::types::{SearchSide, SearchSort};
 use oneclient_db::models::ClusterId;
 
 use crate::hooks::ClusterAction;
@@ -141,6 +141,12 @@ pub fn use_essential_guard() -> State<Option<PendingEssential>> {
     consume_root_context::<EssentialGuardState>().0
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchOverride {
+    pub loader: Option<GameLoader>,
+    pub version: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct BrowserUiState {
     pub query: String,
@@ -148,6 +154,8 @@ pub struct BrowserUiState {
     pub categories: Vec<String>,
     pub sort: SearchSort,
     pub loader: Option<GameLoader>,
+    pub side: Option<SearchSide>,
+    pub search_override: Option<SearchOverride>,
     pub page: usize,
 }
 
@@ -159,6 +167,8 @@ impl Default for BrowserUiState {
             categories: Vec::new(),
             sort: SearchSort::Relevance,
             loader: None,
+            side: None,
+            search_override: None,
             page: 0,
         }
     }
@@ -189,6 +199,7 @@ pub struct OnboardingSelectionState {
     pub import_folder: State<Option<String>>,
     pub import_dedicated: State<bool>,
     pub picks_location: State<bool>,
+    pub chrome_opacity: State<f32>,
 }
 
 pub fn use_provide_onboarding_selection(state: OnboardingSelectionState) {

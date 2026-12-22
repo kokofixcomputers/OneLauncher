@@ -2,26 +2,30 @@ use std::path::PathBuf;
 
 use freya::prelude::*;
 use oneclient_polyplus::api::{self, SkinModel};
+use oneclient_polyplus::colors::{AURA_SLOT, SavedColors};
 use uuid::Uuid;
 
 use super::page::{
-    BACK_VIEW_TYPES, Section, Selection, Shared, VariantPick, WardrobeData, add_to_cart, cart_key,
-    cart_name, collection_label, equip_slot, is_new, perform, perform_then, shop_thumbnail,
-    type_label, variant_label,
+    BACK_VIEW_TYPES, Selection, Shared, WardrobeData, add_to_cart, cart_key, cart_name,
+    collection_label, is_new, perform, perform_then, pet_thumbnail, pick_key, shop_thumbnail,
+    toggle_owned, type_label, variant_label, variant_options,
 };
 use super::parts::{BACK_YAW, CapeSource, CoverThumb, FRONT_YAW, LookThumb, money, price_label};
 use crate::components::{
-    Button, ColorPicker, Icon, IconType, ScrollArea, Segment, SegmentedControl, TextInput,
+    Button, ColorPicker, ColorSlot, Icon, IconType, ScrollArea, Segment, SegmentedControl,
+    TextInput, dropped_skin,
 };
-use crate::hooks::wardrobe::{WardrobeAction, use_transactions};
+use crate::hooks::wardrobe::{
+    ColorEdit, CosmeticBundleKeys, WardrobeAction, use_cosmetic_bundle, use_transactions,
+};
 use crate::hooks::{query_error, query_is_loading, settled_or_loading};
 use crate::i18n::{t, tf};
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 
 fn panel_box() -> Rect {
     rect()
-        .corner_radius(CornerRadius::new_all(12.))
+        .corner_radius(rounded(12.))
         .background(colors::page_elevated())
         .border(border_all_color(1., colors::component_border()))
         .overflow(Overflow::Clip)
@@ -29,7 +33,7 @@ fn panel_box() -> Rect {
 
 fn wardrobe_panel() -> Rect {
     rect()
-        .corner_radius(CornerRadius::new_all(16.))
+        .corner_radius(rounded(16.))
         .background(colors::page_elevated())
         .border(border_all_color(1., colors::component_border()))
 }
@@ -45,7 +49,7 @@ fn centered(text: &str) -> Element {
                 .text(text.to_string())
                 .width(Size::fill())
                 .text_align(TextAlign::Center)
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .color(colors::fg_secondary()),
         )
         .into_element()
@@ -61,7 +65,7 @@ fn centered_block(text: &str) -> Element {
                 .text(text.to_string())
                 .width(Size::fill())
                 .text_align(TextAlign::Center)
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .color(colors::fg_secondary()),
         )
         .into_element()
@@ -72,7 +76,7 @@ fn status_text(status: &Option<String>) -> Option<Element> {
         label()
             .text(text.clone())
             .width(Size::fill())
-            .font_size(12.)
+            .font_size(text_size(12.))
             .color(colors::fg_secondary())
             .into_element()
     })
@@ -95,7 +99,6 @@ fn chip_rows(chips: Vec<Element>) -> Element {
 #[derive(PartialEq)]
 pub(super) struct RightColumn {
     pub data: WardrobeData,
-    pub section: Section,
     pub shared: Shared,
 }
 
@@ -148,7 +151,6 @@ impl Component for RightColumn {
         } else {
             PreviewPanel {
                 data: data.clone(),
-                section: self.section,
                 shared,
             }
             .into_element()
@@ -247,7 +249,7 @@ impl Component for OutfitSwitcher {
                     .height(Size::fill())
                     .center()
                     .padding(Gaps::new_symmetric(0., 10.))
-                    .corner_radius(CornerRadius::new_all(8.))
+                    .corner_radius(rounded(8.))
                     .background(colors::component_bg())
                     .border(border_all_color(1., colors::component_border()))
                     .child(
@@ -255,7 +257,7 @@ impl Component for OutfitSwitcher {
                             .text(text)
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .color(if active.is_some() {
                                 colors::fg_primary()
@@ -288,7 +290,6 @@ impl Component for OutfitSwitcher {
 #[derive(PartialEq)]
 struct PreviewPanel {
     data: WardrobeData,
-    section: Section,
     shared: Shared,
 }
 
@@ -343,53 +344,76 @@ impl Component for PreviewPanel {
             _ => None,
         };
 
-        let show_back = matches!(picked, Some(Selection::MojangCape(_)))
-            || owned.is_some_and(|group| BACK_VIEW_TYPES.contains(&group.kind))
-            || (picked.is_none() && self.section == Section::Cosmetics);
+        let show_back = faces_back(picked.as_ref(), owned.map(|group| group.kind));
 
         let variants = owned
-            .filter(|group| group.ui_variants().len() > 1)
-            .map(|group| {
-                let selected = data
-                    .selected_variant(group)
-                    .map(|variant| variant.name.clone());
-                let pick = VariantPick::new(data, group);
-                let chips: Vec<Element> = group
-                    .ui_variants()
+            .map(|group| (group, variant_options(group)))
+            .filter(|(_, options)| options.len() > 1)
+            .map(|(group, options)| {
+                let current = pick_key(group, &data.pick(group));
+                let chips: Vec<Element> = options
                     .into_iter()
-                    .map(|option| {
-                        let option_id = option.id;
-                        let group_id = group.id;
+                    .map(|(text, pick)| {
+                        let group_key = group.key();
                         let mut picks = shared.variant_picks;
-                        let pick = pick.clone();
+                        let mut trying_on = shared.trying_on;
                         VariantChip {
-                            text: option.name.clone(),
-                            selected: selected.as_deref() == Some(option.name.as_str()),
+                            selected: !pick.is_empty() && pick_key(group, &pick) == current,
+                            text,
+                            // Picking only previews; the Equip button below applies it
                             on_press: EventHandler::new(move |()| {
-                                picks.write().insert(group_id, option_id);
-                                if let Some(keys) = pick.action(option_id) {
-                                    perform(shared.action, shared.status, keys);
-                                }
+                                picks.write().insert(group_key, pick.clone());
+                                trying_on.set(true);
                             }),
                         }
                         .into_element()
                     })
                     .collect();
+                let equip = toggle_owned(data, group);
+                let worn = data.pick_worn(group);
+                let mut status = shared.status;
+                let mut trying_on = shared.trying_on;
                 rect()
                     .vertical()
                     .width(Size::fill())
                     .padding(Gaps::new_all(10.))
                     .spacing(8.)
-                    .corner_radius(CornerRadius::new_all(12.))
+                    .corner_radius(rounded(12.))
                     .background(colors::component_bg())
                     .border(border_all_color(1., colors::component_border()))
                     .child(
                         label()
                             .text(t("oneclient.wardrobe.preview.variants"))
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .color(colors::fg_secondary()),
                     )
                     .child(chip_rows(chips))
+                    .child(
+                        Button::new()
+                            .primary()
+                            .width(Size::fill())
+                            .enabled(!data.busy)
+                            .on_press(move |_| match &equip {
+                                Ok(keys) => {
+                                    trying_on.set(false);
+                                    perform(shared.action, shared.status, keys.clone());
+                                }
+                                Err(message) => status.set(Some(message.clone())),
+                            })
+                            .child(
+                                Icon::new(if worn {
+                                    IconType::XClose
+                                } else {
+                                    IconType::Plus
+                                })
+                                .size(14.),
+                            )
+                            .text(if worn {
+                                t("oneclient.wardrobe.action.unequip")
+                            } else {
+                                t("oneclient.wardrobe.action.equip")
+                            }),
+                    )
                     .into_element()
             });
 
@@ -418,14 +442,14 @@ impl Component for PreviewPanel {
                     .padding(Gaps::new_all(10.))
                     .spacing(8.)
                     .cross_align(Alignment::Center)
-                    .corner_radius(CornerRadius::new_all(12.))
+                    .corner_radius(rounded(12.))
                     .background(colors::component_bg())
                     .border(border_all_color(1., colors::component_border()))
                     .child(
                         label()
                             .text(t("oneclient.wardrobe.preview.particle_color"))
                             .width(Size::flex(1.))
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .color(colors::fg_secondary()),
                     )
                     .maybe_child(current.is_some().then(|| {
@@ -446,7 +470,29 @@ impl Component for PreviewPanel {
                     )
                     .into_element()
             });
-        let footer: Vec<Element> = variants.into_iter().chain(particles).collect();
+        let colors = owned.map(|group| {
+            let cosmetics = data
+                .resolved_pick(group)
+                .into_iter()
+                .filter_map(|(_, id)| Some((id, CosmeticBundleKeys::of(data.variant(id)?.1)?)))
+                .collect();
+            ColorEditor {
+                account: data.account,
+                name: group.name.clone(),
+                aura: group.kind == api::CosmeticType::Aura,
+                cosmetics,
+                saved: data.colors.clone(),
+                error: data.colors_error.clone(),
+                busy: data.busy,
+                shared,
+            }
+            .into_element()
+        });
+        let footer: Vec<Element> = variants
+            .into_iter()
+            .chain(particles)
+            .chain(colors)
+            .collect();
 
         let mut overlay = rect()
             .position(Position::new_absolute().top(0.).left(0.))
@@ -464,7 +510,7 @@ impl Component for PreviewPanel {
                         label()
                             .text(title)
                             .max_lines(1)
-                            .font_size(14.)
+                            .font_size(text_size(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .color(colors::fg_primary()),
                     )
@@ -472,7 +518,7 @@ impl Component for PreviewPanel {
                         label()
                             .text(subtitle)
                             .max_lines(1)
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .color(colors::fg_secondary()),
                     ),
             );
@@ -503,7 +549,7 @@ impl Component for PreviewPanel {
                     None,
                     owned
                         .and_then(|group| data.selected_variant(group))
-                        .and_then(|variant| variant.url.clone())
+                        .and_then(|variant| data.bundle_keys(variant))
                         .map(CapeSource::Plus),
                 )
             }
@@ -517,11 +563,12 @@ impl Component for PreviewPanel {
         let equipped = outfit.map_or_else(|| data.equipped(), |outfit| outfit.equipped.clone());
         let particle_color =
             outfit.map_or_else(|| data.particle_color(), |outfit| outfit.particle_color);
-        let try_on = owned.filter(|_| trying_on).and_then(|group| {
-            let variant = data.selected_variant(group)?;
-            let slot = equip_slot(group, variant)?;
-            let resolved = group.variant_for_skin(variant.id, data.slim);
-            Some((slot, data.variant(resolved)?.1.url.clone()?))
+        let tried = owned.filter(|_| trying_on);
+        let mut equipped = equipped;
+        let try_on: Vec<_> = tried.map_or_else(Vec::new, |group| {
+            // Hide the group's other slots so switching hands doesn't show both
+            equipped.retain(|_, id| group.variants.iter().all(|variant| variant.id != *id));
+            data.pick_bundles(group)
         });
         let cosmetics = data.look_cosmetics(&equipped, try_on);
         let emote = match &picked {
@@ -536,34 +583,232 @@ impl Component for PreviewPanel {
         panel_box()
             .width(Size::fill())
             .height(Size::fill())
-            .center()
+            .vertical()
+            .content(Content::Flex)
+            .main_align(Alignment::Center)
+            .cross_align(Alignment::Center)
             .child(
                 rect()
                     .width(Size::fill())
-                    .height(Size::px(330.))
-                    .child(LookThumb {
-                        uuid: data.uuid.clone(),
-                        skin,
-                        cape,
-                        cosmetics,
-                        emote,
-                        particle_color,
-                        yaw: if show_back { BACK_YAW } else { FRONT_YAW },
-                        zoom: 1.0,
-                        interactive: true,
-                    }),
+                    // Beside a footer the model shrinks, clear of it and of the heading
+                    .padding(Gaps::new(
+                        if footer.is_empty() { 0. } else { 64. },
+                        0.,
+                        0.,
+                        0.,
+                    ))
+                    .height(if footer.is_empty() {
+                        Size::percent(80.)
+                    } else {
+                        Size::flex(1.)
+                    })
+                    .child(
+                        match owned.filter(|group| group.kind == api::CosmeticType::Pet) {
+                            Some(pet) => pet_thumbnail(data, data.pick_bundles(pet), true),
+                            None => LookThumb {
+                                solo: false,
+                                uuid: data.uuid.clone(),
+                                skin,
+                                cape,
+                                cosmetics,
+                                emote,
+                                particle_color,
+                                yaw: if show_back { BACK_YAW } else { FRONT_YAW },
+                                zoom: 1.0,
+                                interactive: true,
+                            }
+                            .into_element(),
+                        },
+                    ),
             )
             .child(overlay)
             .maybe_child((!footer.is_empty()).then(|| {
                 rect()
-                    .position(Position::new_absolute().bottom(0.).left(0.))
-                    .layer(Layer::Relative(1))
                     .vertical()
                     .width(Size::fill())
                     .padding(Gaps::new_all(12.))
                     .spacing(8.)
                     .children(footer)
             }))
+    }
+}
+
+const COLOR_ROWS: f32 = 3.;
+const COLOR_ROW_HEIGHT: f32 = 44.;
+
+/// Pickers for the palette slots the picked cosmetics let players recolor
+#[derive(PartialEq)]
+struct ColorEditor {
+    account: Uuid,
+    name: String,
+    aura: bool,
+    cosmetics: Vec<(i32, CosmeticBundleKeys)>,
+    saved: Option<SavedColors>,
+    error: Option<String>,
+    busy: bool,
+    shared: Shared,
+}
+
+impl Component for ColorEditor {
+    fn render(&self) -> impl IntoElement {
+        // A pick is one cosmetic, or one for each hand
+        let keys = |index: usize| self.cosmetics.get(index).map(|(_, keys)| keys.clone());
+        let bundles = [use_cosmetic_bundle(keys(0)), use_cosmetic_bundle(keys(1))];
+        let cosmetics: Vec<(i32, Vec<ColorSlot>)> = self
+            .cosmetics
+            .iter()
+            .zip(&bundles)
+            .filter_map(|((id, _), query)| {
+                let mut slots = settled_or_loading(query)?.engine?.color_slots();
+                // The particle color picker covers it
+                slots.retain(|slot| !self.aura || slot.id != AURA_SLOT);
+                Some((*id, slots))
+            })
+            .filter(|(_, slots)| !slots.is_empty())
+            .collect();
+        let Some((first, _)) = cosmetics.first() else {
+            return rect().into_element();
+        };
+
+        let panel = rect()
+            .vertical()
+            .width(Size::fill())
+            .padding(Gaps::new_all(10.))
+            .spacing(8.)
+            .corner_radius(rounded(12.))
+            .background(colors::component_bg())
+            .border(border_all_color(1., colors::component_border()));
+        let note = |text: String| {
+            label()
+                .text(text)
+                .font_size(text_size(12.))
+                .color(colors::fg_secondary())
+        };
+        let Some(saved) = &self.saved else {
+            let text = self.error.clone();
+            return panel
+                .child(note(text.unwrap_or_else(|| {
+                    t("oneclient.wardrobe.colors.loading").into()
+                })))
+                .into_element();
+        };
+
+        let targets: Vec<(i32, Vec<String>)> = cosmetics
+            .iter()
+            .map(|(id, slots)| (*id, slots.iter().map(|slot| slot.id.clone()).collect()))
+            .collect();
+        let has_saved = targets.iter().any(|(id, slots)| {
+            let palette = saved.palettes.get(id);
+            palette.is_some_and(|palette| palette.keys().any(|slot| slots.contains(slot)))
+        });
+        let active = saved.active.contains(first);
+        let apply = {
+            let (account, aura, name) = (self.account, self.aura, self.name.clone());
+            let shared = self.shared;
+            EventHandler::new(move |edit: ColorEdit| {
+                let action = WardrobeAction::CosmeticColors {
+                    account,
+                    cosmetics: targets.clone(),
+                    aura,
+                    edit,
+                    name: name.clone(),
+                };
+                perform(shared.action, shared.status, action);
+            })
+        };
+
+        let mut rows: Vec<(i32, &ColorSlot)> = Vec::new();
+        for (id, slots) in &cosmetics {
+            for slot in slots {
+                if rows.iter().all(|(_, other)| other.id != slot.id) {
+                    rows.push((*id, slot));
+                }
+            }
+        }
+        let height = (rows.len() as f32).min(COLOR_ROWS) * COLOR_ROW_HEIGHT;
+        // Room for the scrollbar
+        let gutter = if rows.len() as f32 > COLOR_ROWS {
+            14.
+        } else {
+            0.
+        };
+        let rows = rows.into_iter().map(|(id, slot)| {
+            let custom = saved.worn(id).get(&slot.id).map(|rgb| *rgb as u32);
+            let rgb = custom.unwrap_or(slot.rgb);
+            let shown = Color::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+            let (apply, slot_id, busy) = (apply.clone(), slot.id.clone(), self.busy);
+            rect()
+                .key((id, slot.id.clone()))
+                .horizontal()
+                .width(Size::fill())
+                .height(Size::px(COLOR_ROW_HEIGHT))
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .spacing(8.)
+                .child(
+                    note(slot.name.clone())
+                        .width(Size::flex(1.))
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis),
+                )
+                .child(
+                    ColorPicker::new(shown, |_| {}).on_close(move |picked: Color| {
+                        let picked = (u32::from(picked.r()) << 16)
+                            | (u32::from(picked.g()) << 8)
+                            | u32::from(picked.b());
+                        if picked != rgb && !busy {
+                            apply.call(ColorEdit::Slot(slot_id.clone(), picked as i32));
+                        }
+                    }),
+                )
+                .into_element()
+        });
+
+        let (toggle, reset) = (apply.clone(), apply.clone());
+        panel
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .child(note(t("oneclient.wardrobe.colors.title").into()).width(Size::flex(1.)))
+                    // Hiding an aura's palette would hide its particle color too
+                    .maybe_child((has_saved && !self.aura).then(|| {
+                        Button::new()
+                            .ghost()
+                            .small()
+                            .enabled(!self.busy)
+                            .on_press(move |_| toggle.call(ColorEdit::Active(!active)))
+                            .text(if active {
+                                t("oneclient.wardrobe.colors.use_original")
+                            } else {
+                                t("oneclient.wardrobe.colors.use_custom")
+                            })
+                    }))
+                    .maybe_child(has_saved.then(|| {
+                        Button::new()
+                            .ghost()
+                            .small()
+                            .enabled(!self.busy)
+                            .on_press(move |_| reset.call(ColorEdit::Reset))
+                            .text(t("oneclient.common.reset"))
+                    })),
+            )
+            .child(
+                ScrollArea::new()
+                    .width(Size::fill())
+                    .height(Size::px(height))
+                    .child(
+                        rect()
+                            .vertical()
+                            .width(Size::fill())
+                            .padding(Gaps::new(0., gutter, 0., 0.))
+                            .children(rows),
+                    ),
+            )
+            .into_element()
     }
 }
 
@@ -583,7 +828,7 @@ impl Component for VariantChip {
             .height(Size::px(28.))
             .padding(Gaps::new_symmetric(0., 10.))
             .main_align(Alignment::Center)
-            .corner_radius(CornerRadius::new_all(6.))
+            .corner_radius(rounded(6.))
             .background(if self.selected {
                 colors::brand()
             } else {
@@ -605,10 +850,10 @@ impl Component for VariantChip {
                 label()
                     .text(self.text.clone())
                     .max_lines(1)
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .color(if self.selected {
-                        colors::fg_primary()
+                        colors::on_brand()
                     } else {
                         colors::fg_secondary()
                     }),
@@ -744,7 +989,7 @@ impl Component for CartPane {
                         label()
                             .text(t("oneclient.wardrobe.cart.title"))
                             .width(Size::flex(1.0))
-                            .font_size(16.)
+                            .font_size(text_size(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .color(colors::fg_primary()),
                     )
@@ -776,13 +1021,13 @@ fn totals_row(text: &str, value: String, color: Color, large: bool) -> Element {
             label()
                 .text(text.to_string())
                 .width(Size::flex(1.0))
-                .font_size(if large { 18. } else { 12. })
+                .font_size(text_size(if large { 18. } else { 12. }))
                 .color(colors::fg_primary()),
         )
         .child(
             label()
                 .text(value)
-                .font_size(if large { 22. } else { 12. })
+                .font_size(text_size(if large { 22. } else { 12. }))
                 .font_weight(if large {
                     FontWeight::MEDIUM
                 } else {
@@ -816,7 +1061,7 @@ impl Component for CartRow {
                 rect()
                     .width(Size::px(58.))
                     .height(Size::px(58.))
-                    .corner_radius(CornerRadius::new_all(5.))
+                    .corner_radius(rounded(5.))
                     .background(colors::page())
                     .overflow(Overflow::Clip)
                     .child(CoverThumb {
@@ -834,7 +1079,7 @@ impl Component for CartRow {
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
-                            .font_size(14.)
+                            .font_size(text_size(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .color(colors::fg_primary()),
                     )
@@ -848,7 +1093,7 @@ impl Component for CartRow {
                                     .max_lines(2)
                                     .text_overflow(TextOverflow::Ellipsis)
                                     .width(Size::fill())
-                                    .font_size(12.)
+                                    .font_size(text_size(12.))
                                     .color(colors::fg_secondary())
                             }),
                     ),
@@ -869,7 +1114,7 @@ impl Component for CartRow {
                                 "oneclient.wardrobe.badge.save",
                                 &[&item.discount_percent.unwrap_or(0)],
                             ))
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .color(colors::success())
                     }))
                     .child(
@@ -973,14 +1218,14 @@ impl Component for StoreDetailPanel {
             .child(
                 label()
                     .text(type_label(item.kind))
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .color(colors::fg_secondary()),
             )
             .child(
                 label()
                     .text(item.name.clone())
                     .width(Size::fill())
-                    .font_size(16.)
+                    .font_size(text_size(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .color(colors::fg_primary()),
             )
@@ -997,10 +1242,15 @@ impl Component for StoreDetailPanel {
                     .children(tags.into_iter().map(|tag| {
                         rect()
                             .padding(Gaps::new_symmetric(3., 8.))
-                            .corner_radius(CornerRadius::new_all(5.))
+                            .corner_radius(rounded(5.))
                             .background(colors::component_bg())
                             .border(border_all_color(1., colors::component_border()))
-                            .child(label().text(tag).font_size(11.).color(colors::fg_primary()))
+                            .child(
+                                label()
+                                    .text(tag)
+                                    .font_size(text_size(11.))
+                                    .color(colors::fg_primary()),
+                            )
                             .into_element()
                     }))
             }))
@@ -1012,7 +1262,7 @@ impl Component for StoreDetailPanel {
                         label()
                             .text(text)
                             .width(Size::fill())
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .color(colors::fg_secondary())
                     }),
             );
@@ -1026,21 +1276,22 @@ impl Component for StoreDetailPanel {
             .child(
                 panel_box()
                     .width(Size::fill())
-                    .height(Size::px(330.))
+                    .height(Size::percent(55.))
+                    .min_height(Size::px(330.))
                     .child(shop_thumbnail(data, &item, &variant, true))
                     .maybe_child(badge.map(|(text, color)| {
                         rect()
                             .position(Position::new_absolute().top(12.).left(12.))
                             .layer(Layer::Relative(1))
                             .padding(Gaps::new_symmetric(3., 8.))
-                            .corner_radius(CornerRadius::new_all(5.))
+                            .corner_radius(rounded(5.))
                             .background(color)
                             .child(
                                 label()
                                     .text(text)
-                                    .font_size(11.)
+                                    .font_size(text_size(11.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .color(colors::fg_primary()),
+                                    .color(colors::on_color(color)),
                             )
                     })),
             )
@@ -1062,7 +1313,7 @@ impl Component for StoreDetailPanel {
                     .child(if owned {
                         label()
                             .text(t("oneclient.wardrobe.preview.already_owned"))
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .color(colors::fg_secondary())
                             .into_element()
                     } else {
@@ -1138,7 +1389,7 @@ impl Component for BundleDetailPanel {
                 rect()
                     .width(Size::fill())
                     .height(Size::px(200.))
-                    .corner_radius(CornerRadius::new_all(5.))
+                    .corner_radius(rounded(5.))
                     .background(colors::page())
                     .overflow(Overflow::Clip)
                     .child(CoverThumb {
@@ -1148,14 +1399,14 @@ impl Component for BundleDetailPanel {
             .child(
                 label()
                     .text(t("oneclient.wardrobe.preview.bundle"))
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .color(colors::fg_secondary()),
             )
             .child(
                 label()
                     .text(bundle.name.clone())
                     .width(Size::fill())
-                    .font_size(16.)
+                    .font_size(text_size(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .color(colors::fg_primary()),
             )
@@ -1173,7 +1424,7 @@ impl Component for BundleDetailPanel {
                         label()
                             .text(text)
                             .width(Size::fill())
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .color(colors::fg_secondary())
                     }),
             )
@@ -1224,7 +1475,7 @@ impl Component for HistoryList {
                         .cross_align(Alignment::Center)
                         .padding(Gaps::new_symmetric(10., 13.))
                         .spacing(13.)
-                        .corner_radius(CornerRadius::new_all(8.))
+                        .corner_radius(rounded(8.))
                         .border(border_all_color(1., colors::component_border()))
                         .child(
                             rect()
@@ -1233,14 +1484,14 @@ impl Component for HistoryList {
                                 .child(
                                     label()
                                         .text(tf("oneclient.wardrobe.history.order", &[&tx.id]))
-                                        .font_size(14.)
+                                        .font_size(text_size(14.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .color(colors::fg_primary()),
                                 )
                                 .child(
                                     label()
                                         .text(provider_name(&tx.provider))
-                                        .font_size(12.)
+                                        .font_size(text_size(12.))
                                         .color(colors::fg_secondary()),
                                 ),
                         )
@@ -1254,14 +1505,14 @@ impl Component for HistoryList {
                             };
                             label()
                                 .text(text)
-                                .font_size(14.)
+                                .font_size(text_size(14.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .color(colors::fg_primary())
                         }))
                         .child(
                             label()
                                 .text(status)
-                                .font_size(12.)
+                                .font_size(text_size(12.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .color(color),
                         )
@@ -1345,6 +1596,17 @@ impl Component for AddSkinPanel {
         let mut file = use_state(|| None::<PathBuf>);
         let slim = use_state(|| false);
         let mut message = use_state(|| None::<String>);
+
+        let mut skin_drop = dropped_skin();
+        let incoming = skin_drop.read().clone();
+        use_side_effect_with_deps(&incoming, move |incoming| {
+            if let Some(path) = incoming {
+                let mut source = source;
+                source.set(SkinSource::File);
+                file.set(Some(path.clone()));
+                skin_drop.set(None);
+            }
+        });
 
         let account = self.account;
         let close = self.on_close.clone();
@@ -1458,7 +1720,7 @@ impl Component for AddSkinPanel {
                                 .width(Size::flex(1.0))
                                 .max_lines(1)
                                 .text_overflow(TextOverflow::Ellipsis)
-                                .font_size(12.)
+                                .font_size(text_size(12.))
                                 .color(colors::fg_secondary()),
                         ),
                 )
@@ -1501,7 +1763,7 @@ impl Component for AddSkinPanel {
                         label()
                             .text(t("oneclient.wardrobe.skins.add"))
                             .width(Size::flex(1.0))
-                            .font_size(16.)
+                            .font_size(text_size(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .color(colors::fg_primary()),
                     )
@@ -1537,7 +1799,7 @@ impl Component for AddSkinPanel {
                 label()
                     .text(message.read().clone().unwrap_or_else(|| note.to_string()))
                     .width(Size::fill())
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .color(colors::fg_secondary()),
             )
             .maybe_child(status_text(&shared.status.read().clone()))
@@ -1550,5 +1812,35 @@ impl Component for AddSkinPanel {
                     .child(Icon::new(IconType::Plus).size(14.))
                     .text(t("oneclient.wardrobe.skins.add")),
             )
+    }
+}
+
+fn faces_back(picked: Option<&Selection>, owned: Option<api::CosmeticType>) -> bool {
+    matches!(picked, Some(Selection::MojangCape(_)))
+        || owned.is_some_and(|kind| BACK_VIEW_TYPES.contains(&kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_picked_faces_front() {
+        assert!(!faces_back(None, None));
+    }
+
+    #[test]
+    fn back_items_face_back() {
+        assert!(faces_back(Some(&Selection::MojangCape("a".into())), None));
+        for kind in BACK_VIEW_TYPES {
+            assert!(faces_back(Some(&Selection::Shop(1)), Some(kind)));
+        }
+    }
+
+    #[test]
+    fn other_picks_face_front() {
+        assert!(!faces_back(Some(&Selection::Shop(1)), Some(api::CosmeticType::Hat)));
+        assert!(!faces_back(Some(&Selection::Skin(1)), None));
+        assert!(!faces_back(Some(&Selection::Emote(1)), None));
     }
 }

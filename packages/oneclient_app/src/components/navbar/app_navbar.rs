@@ -4,12 +4,14 @@ use freya::{
     router::{RouterContext, use_route},
 };
 
+use crate::theme::{rounded, text_size};
 use crate::{
     Route,
-    components::{Avatar, Icon, IconType},
+    components::{Avatar, HomeStack, Icon, IconType, use_home_stack},
     hooks::{
         settled_or_loading, try_default_account, use_active_cluster_id, use_browser_type,
-        use_clusters, use_current_account, use_dispatch, use_notifications_snapshot,
+        use_chat_allowed, use_chat_unread, use_clusters, use_current_account, use_dispatch,
+        use_notifications_snapshot,
     },
     i18n::t,
     theme,
@@ -38,7 +40,7 @@ impl Component for Navbar {
         let eased = intro.get().value();
         let slide = (1.0 - eased) * -theme::NAVBAR_HEIGHT_PX;
 
-        let over_art = matches!(use_route::<Route>(), Route::Home {});
+        let over_art = home_page_in_view(&use_route::<Route>(), use_home_stack());
         let measured = *navbar_width.read();
         let show_logo = measured <= 0. || measured > LOGO_HIDE_NAVBAR_W;
 
@@ -75,6 +77,12 @@ impl Component for Navbar {
                     .position(Position::new_absolute().top(0.).left(0.).right(0.)),
             )
     }
+}
+
+/// Home's art is only behind the navbar while the home page (not the versions page
+/// it scrolls into) is in view
+fn home_page_in_view(route: &Route, stack: Option<HomeStack>) -> bool {
+    matches!(route, Route::Home {}) && !stack.is_some_and(|stack| *stack.on_versions.read())
 }
 
 fn navbar_left(show_logo: bool, over_art: bool) -> impl IntoElement {
@@ -126,19 +134,16 @@ struct NavbarLogo {
 
 impl Component for NavbarLogo {
     fn render(&self) -> impl IntoElement {
-        let bytes = use_memo(|| crate::AppAssets::get_bytes("logo.svg").unwrap_or_default());
-
-        SvgViewer::new(("logo.svg", bytes.read().cloned()))
-            .show_loader(false)
-            .height(Size::px(44.))
-            .width(Size::px(214.))
-            .color(primary_color(self.over_art))
+        theme::wordmark(214., 44., primary_color(self.over_art))
     }
 }
 
 fn navbar_center(is_small: bool) -> impl IntoElement {
     let route = use_route::<Route>();
-    let over_art = matches!(route, Route::Home {});
+    let stack = use_home_stack();
+    let over_art = home_page_in_view(&route, stack);
+    let on_versions = route == Route::Clusters {}
+        || (matches!(route, Route::Home {}) && stack.is_some_and(|s| *s.on_versions.read()));
     let browse_target = browse_target();
 
     rect()
@@ -152,14 +157,14 @@ fn navbar_center(is_small: bool) -> impl IntoElement {
         .cross_align(Alignment::Center)
         .spacing(if is_small { 12. } else { 4. })
         .child(NavLink {
-            active: route == Route::Home {},
-            target: NavTarget::Route(Route::Home {}),
+            active: over_art,
+            target: NavTarget::Home,
             nav_label: t("oneclient.components.navbar.home"),
             over_art,
         })
         .child(NavLink {
-            active: route == Route::Clusters {},
-            target: NavTarget::Route(Route::Clusters {}),
+            active: on_versions,
+            target: NavTarget::Versions,
             nav_label: t("oneclient.components.navbar.versions"),
             over_art,
         })
@@ -202,6 +207,9 @@ fn browse_target() -> Route {
 #[derive(PartialEq, Clone)]
 enum NavTarget {
     Route(Route),
+    /// Home's page, scrolled back up to the top if it was on the versions page
+    Home,
+    Versions,
 }
 
 #[derive(PartialEq)]
@@ -220,6 +228,8 @@ impl Component for NavLink {
 
         let active = self.active;
         let target = self.target.clone();
+        let stack = use_home_stack();
+        let at_home = matches!(use_route::<Route>(), Route::Home {});
         let nav_label = self.nav_label;
         let over_art = self.over_art;
 
@@ -243,7 +253,7 @@ impl Component for NavLink {
             .cross_align(Alignment::Center)
             .height(Size::px(36.))
             .width(Size::px(nav_label.len() as f32 * 10. + 34.))
-            .corner_radius(CornerRadius::new_all(10.))
+            .corner_radius(rounded(10.))
             .background(background)
             .maybe(active, |el| {
                 el.border(
@@ -263,6 +273,25 @@ impl Component for NavLink {
                     NavTarget::Route(route) => {
                         let _ = RouterContext::get().push(route.clone());
                     }
+                    NavTarget::Home => {
+                        if let Some(stack) = stack {
+                            stack.set_open(false);
+                        }
+                        if !at_home {
+                            let _ = RouterContext::get().push(Route::Home {});
+                        }
+                    }
+                    NavTarget::Versions => match stack {
+                        Some(stack) => {
+                            stack.set_open(true);
+                            if !at_home {
+                                let _ = RouterContext::get().push(Route::Home {});
+                            }
+                        }
+                        None => {
+                            let _ = RouterContext::get().push(Route::Clusters {});
+                        }
+                    },
                 }
             })
             .on_pointer_over(move |_| hovering.set(true))
@@ -271,7 +300,7 @@ impl Component for NavLink {
             .child(
                 label()
                     .text(nav_label)
-                    .font_size(16.)
+                    .font_size(text_size(16.))
                     .font_weight(if active {
                         FontWeight::MEDIUM
                     } else {
@@ -293,10 +322,24 @@ impl Component for NavbarRight {
         let current_account = use_current_account();
         let dispatch = use_dispatch();
         let unread = use_notifications_snapshot().unread_count();
+        let unread_chats = use_chat_unread();
+        let chat_allowed = use_chat_allowed();
+
+        let has_account = settled_or_loading(&current_account)
+            .is_none_or(|account| account.is_some_and(|account| account.is_microsoft()));
 
         let account_uuid = try_default_account(&current_account)
             .map(|account| account.id.to_string())
             .unwrap_or_else(|| uuid::Uuid::nil().to_string());
+
+        let social_dispatch = dispatch.clone();
+        let toggle_social = move |_| {
+            if crate::view::chat::is_chat_window_open() {
+                crate::view::chat::open_chat_window();
+            } else {
+                social_dispatch.toggle_social();
+            }
+        };
 
         let notif_dispatch = dispatch.clone();
         let open_notifications = move |_| {
@@ -307,22 +350,19 @@ impl Component for NavbarRight {
             dispatch.toggle_control_center();
         };
 
-        let open_stats = |_| {
-            let _ = RouterContext::get().push(Route::Stats {});
-        };
-
         rect()
             .horizontal()
             .width(Size::flex(1.0))
             .main_align(Alignment::End)
             .cross_align(Alignment::Center)
             .spacing(8.)
-            .child(
+            .maybe_child(chat_allowed.then(|| {
                 super::navbar_button(foreground)
-                    .tooltip(t("oneclient.components.navbar.stats"))
-                    .child(Icon::new(IconType::LineChartUp01).size(20.))
-                    .on_press(open_stats),
-            )
+                    .tooltip(t("oneclient.components.navbar.social"))
+                    .enabled(has_account)
+                    .child(social_icon(unread_chats))
+                    .on_press(toggle_social)
+            }))
             .child(
                 super::navbar_button(foreground)
                     .tooltip(t("oneclient.components.navbar.notifications"))
@@ -337,7 +377,10 @@ impl Component for NavbarRight {
                     .on_press(open_control_center)
                     .child(avatar_with_gear(account_uuid)),
             )
-            .child(super::window_controls_with(foreground))
+            .child(super::window_controls_with(
+                foreground,
+                super::close_launcher,
+            ))
     }
 }
 
@@ -352,7 +395,7 @@ fn avatar_with_gear(uuid: String) -> impl IntoElement {
                 .position(Position::new_absolute().bottom(-7.).right(-7.))
                 .width(Size::px(16.))
                 .height(Size::px(16.))
-                .corner_radius(CornerRadius::from(7.))
+                .corner_radius(rounded(7.))
                 .background(theme::colors::page_elevated())
                 .border(
                     Border::new()
@@ -370,6 +413,23 @@ fn avatar_with_gear(uuid: String) -> impl IntoElement {
         )
 }
 
+fn social_icon(unread: bool) -> impl IntoElement {
+    rect()
+        .width(Size::px(20.))
+        .height(Size::px(20.))
+        .child(Icon::new(IconType::Users01).size(20.))
+        .maybe_child(unread.then(|| {
+            rect()
+                .position(Position::new_absolute().top(-2.).right(-2.))
+                .width(Size::px(8.))
+                .height(Size::px(8.))
+                .corner_radius(theme::rounded(4.))
+                .background(theme::colors::brand())
+                .layer(Layer::Relative(3))
+                .into_element()
+        }))
+}
+
 fn notification_bell(unread: usize) -> impl IntoElement {
     rect()
         .width(Size::px(20.))
@@ -380,7 +440,7 @@ fn notification_bell(unread: usize) -> impl IntoElement {
                 .position(Position::new_absolute().top(-4.).right(-4.))
                 .width(Size::px(16.))
                 .height(Size::px(16.))
-                .corner_radius(CornerRadius::from(8.))
+                .corner_radius(rounded(8.))
                 .background(theme::colors::danger())
                 .layer(Layer::Relative(3))
                 .center()
@@ -391,7 +451,7 @@ fn notification_bell(unread: usize) -> impl IntoElement {
                         } else {
                             unread.to_string()
                         })
-                        .font_size(10.)
+                        .font_size(text_size(10.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .color(theme::colors::fg_primary()),
                 )

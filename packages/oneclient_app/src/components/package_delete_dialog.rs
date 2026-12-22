@@ -2,7 +2,7 @@ use freya::prelude::*;
 
 use crate::components::{Button, Icon, IconType, OverlayPopup};
 use crate::i18n::{t, tf};
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 
 pub fn use_shared_delete(
@@ -18,16 +18,20 @@ pub fn use_shared_delete(
             let delete = delete.clone();
             spawn(async move {
                 let clusters = match crate::launcher::state() {
-                    Ok(state) => oneclient_core::clusters_sharing_artifact(
-                        cluster_id,
-                        &hash,
-                        &state.services.content(),
-                    )
-                    .await
-                    .unwrap_or_else(|err| {
-                        tracing::warn!(%err, "could not check whether this package is shared");
-                        None
-                    }),
+                    Ok(state) => {
+                        let content = state.services.content();
+                        let shared = if crate::components::parse_folder_pack_id(&hash).is_some() {
+                            oneclient_core::clusters_sharing_global_folders(cluster_id, &content)
+                                .await
+                        } else {
+                            oneclient_core::clusters_sharing_artifact(cluster_id, &hash, &content)
+                                .await
+                        };
+                        shared.unwrap_or_else(|err| {
+                            tracing::warn!(%err, "could not check whether this package is shared");
+                            None
+                        })
+                    }
                     Err(_) => None,
                 };
                 match clusters {
@@ -89,7 +93,7 @@ impl Component for SharedPackageDeleteDialog {
                         .max_width(Size::window_percent(90.))
                         .spacing(14.)
                         .padding(Gaps::new_all(20.))
-                        .corner_radius(CornerRadius::new_all(14.))
+                        .corner_radius(rounded(14.))
                         .background(colors::card())
                         .border(border_all_color(1., colors::component_border()))
                         .child(
@@ -105,7 +109,7 @@ impl Component for SharedPackageDeleteDialog {
                                 .child(
                                     label()
                                         .text(title)
-                                        .font_size(16.)
+                                        .font_size(text_size(16.))
                                         .font_weight(FontWeight::SEMI_BOLD)
                                         .color(colors::fg_primary()),
                                 ),
@@ -113,7 +117,7 @@ impl Component for SharedPackageDeleteDialog {
                         .child(
                             label()
                                 .text(body)
-                                .font_size(12.)
+                                .font_size(text_size(12.))
                                 .width(Size::fill())
                                 .color(colors::fg_secondary()),
                         )

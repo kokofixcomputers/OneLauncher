@@ -10,11 +10,11 @@ mod event;
 pub mod progress;
 pub mod prompt;
 
-pub use bus::{EventBus, EventReceiver, NotificationBuilder};
+pub use bus::{EventBus, EventReceiver, NotificationBuilder, watch_launches};
 pub use error::{EventError, EventResult};
 pub use event::{
-    CrashFix, CrashMod, CrashModAction, CrashModIssue, CrashModIssueKind, CrashRemedy, Event,
-    GameCrash, GameEvent, LaunchStage, Level, Message, Notification, ProgressEvent, Signal,
+    ChatEvent, CrashFix, CrashMod, CrashModAction, CrashModIssue, CrashModIssueKind, CrashRemedy,
+    Event, GameCrash, GameEvent, LaunchStage, Level, Message, Notification, ProgressEvent, Signal,
     VersionRange,
 };
 pub use progress::{

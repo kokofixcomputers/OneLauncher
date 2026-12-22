@@ -100,6 +100,9 @@ impl PackageProvider for ModrinthProvider {
                     groups.push(vec![format!("categories:{category}")]);
                 }
             }
+            if let Some(side) = filters.side {
+                groups.extend(side.modrinth_facets());
+            }
             if !groups.is_empty() {
                 params.append_pair(
                     "facets",
@@ -725,10 +728,14 @@ impl ModrinthProject {
             gallery: self
                 .gallery
                 .into_iter()
-                .map(|g| GalleryImage {
-                    url: g.raw_url.filter(|url| !url.is_empty()).unwrap_or(g.url),
-                    title: g.title.filter(|t| !t.is_empty()),
-                    featured: g.featured,
+                .map(|g| {
+                    let raw_url = g.raw_url.filter(|url| !url.is_empty());
+                    GalleryImage {
+                        thumbnail_url: raw_url.is_some().then(|| g.url.clone()),
+                        url: raw_url.unwrap_or(g.url),
+                        title: g.title.filter(|t| !t.is_empty()),
+                        featured: g.featured,
+                    }
                 })
                 .collect(),
             license,
@@ -856,6 +863,7 @@ impl From<ModrinthVersion> for VersionSummary {
             downloads: v.downloads,
             file_size,
             dependencies: v.dependencies.into_iter().map(Into::into).collect(),
+            blocked: false,
         }
     }
 }

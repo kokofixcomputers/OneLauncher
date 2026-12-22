@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use freya::prelude::spawn_forever;
+use freya::prelude::spawn_in_window;
 use freya::query::{QueriesStorage, Query, QueryCapability, UseQuery, use_query};
 use notify::{Event, EventKind};
 use oneclient_core::{ClusterError, DataPackInfo, LEVEL_DAT, LauncherError, WORLD_ICON, WorldInfo};
@@ -138,7 +138,7 @@ pub fn spawn_world_task(
     failure_title: &'static str,
     task: impl Future<Output = Result<(), LauncherError>> + 'static,
 ) {
-    spawn_forever(async move {
+    spawn_in_window(async move {
         if let Err(err) = task.await {
             dispatch
                 .notify(failure_title)
@@ -185,6 +185,14 @@ pub async fn delete_world(cluster_id: i64, world: String) -> Result<(), Launcher
 
 pub async fn invalidate_cluster_worlds() {
     QueriesStorage::<ClusterWorldsQuery>::invalidate_all().await;
+}
+
+/// Everything about worlds, for a change the app did not make itself such as
+/// a CLI command
+pub async fn invalidate_all_world_queries() {
+    QueriesStorage::<ClusterWorldsQuery>::invalidate_all().await;
+    QueriesStorage::<WorldDataPacksQuery>::invalidate_all().await;
+    QueriesStorage::<WorldSizeQuery>::invalidate_all().await;
 }
 
 pub async fn delete_world_datapack(

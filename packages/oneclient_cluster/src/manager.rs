@@ -1,5 +1,6 @@
 use oneclient_db::dao::{
-    applied_migration as migration_dao, cluster as cluster_dao, setting_profile as profile_dao,
+    applied_migration as migration_dao, artifact as artifact_dao, cluster as cluster_dao,
+    setting_profile as profile_dao,
 };
 use oneclient_db::models::{ClusterId, ClusterKind, ClusterPatch, NewCluster};
 
@@ -13,7 +14,7 @@ use oneclient_common::patch::Patch;
 use oneclient_db::DbPool;
 use tokio::sync::Mutex;
 
-use crate::cluster::{Cluster, encode_tags, remove_mods_link};
+use crate::cluster::{Cluster, DirTarget, encode_tags, remove_mods_link};
 use crate::error::ClusterError;
 use crate::options::{ClusterUpdate, CreateClusterOptions};
 use crate::screenshots::thumbnail;
@@ -74,6 +75,16 @@ impl ClusterManager {
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
+    pub async fn set_takes_bundles(&self, cluster_id: ClusterId) -> ClusterResult<Cluster> {
+        cluster_dao::set_takes_bundles(&self.db, cluster_id).await?;
+        let cluster = self.get(cluster_id).await?;
+        if let Ok(dir) = cluster.dir() {
+            crate::identity::write(&dir, &identity_of(&cluster)).await;
+        }
+        Ok(cluster)
+    }
+
+    #[tracing::instrument(level = "debug", skip(self))]
     pub async fn find_by_folder_name(&self, folder_name: &str) -> ClusterResult<Option<Cluster>> {
         cluster_dao::get_by_folder_name(&self.db, folder_name)
             .await?
@@ -97,6 +108,70 @@ impl ClusterManager {
     ) -> ClusterResult<Cluster> {
         let _guard = self.provisioning.lock().await;
         self.create_core(global, options).await
+    }
+
+    #[tracing::instrument(skip(self, on_progress))]
+    pub async fn duplicate(
+        &self,
+        cluster_id: ClusterId,
+        name: &str,
+        on_progress: impl Fn(u64, u64) + Send + Sync,
+    ) -> ClusterResult<Cluster> {
+        let source = self.get(cluster_id).await?;
+        let staging =
+            oneclient_common::paths::cluster_trash_dir()?.join(format!("duplicate-{cluster_id}"));
+        let mut guard = None;
+        let mut created = Created::default();
+        let mut placed = None;
+        let result = async {
+            let _ = polyio::remove_dir_all(&staging).await;
+            polyio::create_dir_all(&staging).await?;
+            let identity = crate::identity::InstanceIdentity {
+                name: name.to_string(),
+                user_created: true,
+                ..identity_of(&source)
+            };
+            crate::identity::write(&staging, &identity).await;
+            let source_dir = source.dir()?;
+            if source_dir.is_dir() {
+                copy_instance_files(&source_dir, &staging, on_progress).await?;
+            }
+            ensure_content_dirs(&staging).await?;
+            guard = Some(self.provisioning.lock().await);
+            let folder_name = resolve_unique_folder_name(&self.db, &source.folder_name).await?;
+            let cluster_path = oneclient_common::paths::clusters_dir()?.join(&folder_name);
+            polyio::rename(&staging, &cluster_path).await?;
+            placed = Some(cluster_path);
+            duplicate_rows(&self.db, &source, name, &folder_name, &mut created).await
+        }
+        .await;
+
+        match result {
+            Ok(cluster) => {
+                tracing::info!(
+                    from = cluster_id,
+                    cluster_id = cluster.id,
+                    "duplicated cluster"
+                );
+                self.mark_new(cluster.id).await;
+                Ok(cluster)
+            }
+            Err(err) => {
+                tracing::warn!(from = cluster_id, error = %err, "cluster duplication failed, cleaning up");
+                created.undo(&self.db).await;
+                let _ = polyio::remove_dir_all(placed.as_ref().unwrap_or(&staging)).await;
+                drop(guard);
+                Err(err)
+            }
+        }
+    }
+
+    async fn mark_new(&self, cluster_id: ClusterId) {
+        if let Err(err) =
+            migration_dao::mark_applied(&self.db, &unlinked_mods_repair_id(cluster_id)).await
+        {
+            tracing::warn!(cluster_id, error = %err, "failed to record a one-time repair");
+        }
     }
 
     /// Returns `None` if a cluster for this version/loader already exists
@@ -161,7 +236,7 @@ impl ClusterManager {
             folder_stem.clone()
         };
 
-        let folder_name = resolve_unique_folder_name(&folder_stem).await?;
+        let folder_name = resolve_unique_folder_name(&self.db, &folder_stem).await?;
         let cluster_path = oneclient_common::paths::clusters_dir()?.join(&folder_name);
 
         match create_inner(
@@ -176,12 +251,7 @@ impl ClusterManager {
         {
             Ok(cluster) => {
                 tracing::info!(cluster_id = cluster.id, name = %cluster.name, "created cluster");
-                if let Err(err) =
-                    migration_dao::mark_applied(&self.db, &unlinked_mods_repair_id(cluster.id))
-                        .await
-                {
-                    tracing::warn!(cluster_id = cluster.id, error = %err, "failed to record a one-time repair");
-                }
+                self.mark_new(cluster.id).await;
                 Ok(cluster)
             }
             Err(err) => {
@@ -204,28 +274,22 @@ impl ClusterManager {
             ensure_profile_exists(&self.db, profile_name).await?;
         }
 
-        if existing.user_created {
-            if let Some(raw) = update.name.as_deref()
-                && raw.trim() != existing.name
-            {
-                let limit = existing
-                    .linked_modpack_hash
-                    .is_none()
-                    .then_some(crate::naming::MAX_NAME_CHARS);
-                crate::naming::validate_name(raw, limit).map_err(ClusterError::InvalidName)?;
-            }
-            for tag in update.tags.iter().flatten() {
-                if !existing.tags.contains(tag) {
-                    crate::naming::validate_tag(tag).map_err(ClusterError::InvalidName)?;
-                }
+        if let Some(raw) = update.name.as_deref()
+            && raw.trim() != existing.name
+        {
+            let limit = existing
+                .linked_modpack_hash
+                .is_none()
+                .then_some(crate::naming::MAX_NAME_CHARS);
+            crate::naming::validate_name(raw, limit).map_err(ClusterError::InvalidName)?;
+        }
+        for tag in update.tags.iter().flatten() {
+            if !existing.tags.contains(tag) {
+                crate::naming::validate_tag(tag).map_err(ClusterError::InvalidName)?;
             }
         }
 
-        let name = match update.name.as_deref() {
-            Some(raw) if existing.user_created => Some(raw.trim().to_string()),
-            Some(raw) => Some(Self::sanitize_name(raw)),
-            None => None,
-        };
+        let name = update.name.as_deref().map(|raw| raw.trim().to_string());
         if name.as_deref().is_some_and(str::is_empty) {
             return Err(ClusterError::EmptyName);
         }
@@ -414,6 +478,10 @@ impl ClusterManager {
                 .await?;
         }
 
+        if !cluster.uses_dedicated_dir() {
+            self.hand_over_shared_packs(&cluster).await?;
+        }
+
         let trashed = if remove_files && cluster.is_isolated() {
             move_to_trash(&cluster).await
         } else {
@@ -434,6 +502,17 @@ impl ClusterManager {
 
         remove_mods_link(&cluster.folder_name).await;
 
+        if let Some(profile) = cluster.setting_profile_name.as_deref()
+            && profile == cluster.folder_name
+            && self.list().await.is_ok_and(|rest| {
+                rest.iter()
+                    .all(|other| other.setting_profile_name.as_deref() != Some(profile))
+            })
+            && let Err(err) = profile_dao::delete_by_name(&self.db, profile).await
+        {
+            tracing::warn!(cluster_id, error = %err, "failed to remove the deleted cluster's settings profile");
+        }
+
         if let Some(trashed) = trashed {
             if let Err(err) = polyio::remove_dir_all(&trashed).await {
                 tracing::warn!(
@@ -451,6 +530,27 @@ impl ClusterManager {
         }
 
         tracing::info!(cluster_id, remove_files, "deleted cluster");
+        Ok(())
+    }
+
+    /// Pack rows cascade away with the cluster, so a pack only this cluster
+    /// listed would drop out of the shared folder for everyone still using it
+    async fn hand_over_shared_packs(&self, cluster: &Cluster) -> ClusterResult<()> {
+        let sharing: Vec<ClusterId> = self
+            .list()
+            .await?
+            .into_iter()
+            .filter(|other| other.id != cluster.id && other.shares_dir_with(cluster))
+            .map(|other| other.id)
+            .collect();
+        if sharing.is_empty() {
+            return Ok(());
+        }
+
+        for content_type in [ContentType::ResourcePack, ContentType::Shader] {
+            artifact_dao::give_global_links(&self.db, cluster.id, content_type as i64, &sharing)
+                .await?;
+        }
         Ok(())
     }
 
@@ -478,18 +578,72 @@ impl ClusterManager {
         dedicated: bool,
         is_running: bool,
     ) -> ClusterResult<()> {
+        let target = if dedicated {
+            DirTarget::Dedicated
+        } else {
+            DirTarget::Shared(None)
+        };
+        self.set_dir_target(cluster_id, &target, is_running).await
+    }
+
+    #[tracing::instrument(level = "debug", skip(self))]
+    pub async fn set_dir_target(
+        &self,
+        cluster_id: ClusterId,
+        target: &DirTarget,
+        is_running: bool,
+    ) -> ClusterResult<()> {
         if is_running {
             return Err(ClusterError::AlreadyRunning(cluster_id));
         }
 
         let cluster = self.get(cluster_id).await?;
-        if !dedicated && cluster.is_isolated() {
+        if *target != DirTarget::Dedicated && cluster.is_isolated() {
             return Err(ClusterError::DedicatedRequired(cluster_id));
         }
 
+        let dir = cluster.dir()?;
         let marker = cluster.dedicated_marker()?;
-        if dedicated {
-            polyio::create_dir_all(cluster.dir()?).await?;
+        let group_marker = dir.join(oneclient_common::paths::SHARED_GROUP_MARKER);
+        match target {
+            DirTarget::Dedicated => {
+                polyio::create_dir_all(&dir).await?;
+                polyio::write(&marker, b"").await?;
+                if group_marker.exists() {
+                    polyio::remove_file(&group_marker).await.ok();
+                }
+            }
+            DirTarget::Shared(group) => {
+                if let Some(group) = group {
+                    let group = self
+                        .find_shared_group(group)
+                        .await?
+                        .ok_or_else(|| ClusterError::SharedGroupMissing(group.clone()))?;
+                    polyio::create_dir_all(&dir).await?;
+                    polyio::write_atomic(&group_marker, group.as_bytes()).await?;
+                } else if group_marker.exists() {
+                    polyio::remove_file(&group_marker).await?;
+                }
+                if marker.exists() {
+                    polyio::remove_file(&marker).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(level = "debug", skip(self))]
+    pub async fn set_shared_packs(
+        &self,
+        cluster_id: ClusterId,
+        enabled: bool,
+    ) -> ClusterResult<()> {
+        let marker = self
+            .get(cluster_id)
+            .await?
+            .dir()?
+            .join(oneclient_common::paths::SHARED_PACKS_MARKER);
+        if enabled {
             polyio::write(&marker, b"").await?;
         } else if marker.exists() {
             polyio::remove_file(&marker).await?;
@@ -497,25 +651,106 @@ impl ClusterManager {
         Ok(())
     }
 
+    #[tracing::instrument(level = "debug", skip(self))]
+    pub async fn list_shared_groups(&self) -> ClusterResult<Vec<String>> {
+        let Ok(mut entries) = polyio::read_dir(oneclient_common::paths::shared_groups_dir()?).await
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut groups = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if polyio::stat(entry.path())
+                .await
+                .is_ok_and(|meta| meta.is_dir())
+                && oneclient_common::paths::is_shared_group_name(&name)
+            {
+                groups.push(name);
+            }
+        }
+        groups.sort_by_key(|name| name.to_lowercase());
+        Ok(groups)
+    }
+
+    pub async fn find_shared_group(&self, name: &str) -> ClusterResult<Option<String>> {
+        let name = name.to_lowercase();
+        Ok(self
+            .list_shared_groups()
+            .await?
+            .into_iter()
+            .find(|group| group.to_lowercase() == name))
+    }
+
+    #[tracing::instrument(level = "debug", skip(self))]
+    pub async fn delete_shared_group(&self, name: &str) -> ClusterResult<()> {
+        if !oneclient_common::paths::is_shared_group_name(name) {
+            return Err(ClusterError::InvalidSharedGroupName);
+        }
+        if self.list().await?.iter().any(|cluster| {
+            cluster
+                .shared_group()
+                .is_some_and(|group| group.to_lowercase() == name.to_lowercase())
+        }) {
+            return Err(ClusterError::SharedGroupInUse(name.to_string()));
+        }
+
+        let trash = oneclient_common::paths::cluster_trash_dir()?;
+        polyio::create_dir_all(&trash).await?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let trashed = trash.join(format!("shared-{name}-{stamp}"));
+        polyio::rename(
+            oneclient_common::paths::shared_group_dir(Some(name))?,
+            &trashed,
+        )
+        .await?;
+        if let Err(err) = polyio::remove_dir_all(&trashed).await {
+            tracing::warn!(group = name, error = %err, "could not clear a deleted shared folder; it is cleared at the next start");
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(level = "debug", skip(self))]
+    pub async fn create_shared_group(&self, name: &str) -> ClusterResult<String> {
+        let name = Self::sanitize_name(&cap_folder_stem(name));
+        if !oneclient_common::paths::is_shared_group_name(&name) {
+            return Err(ClusterError::InvalidSharedGroupName);
+        }
+        if ["shared", "dedicated"].contains(&name.to_lowercase().as_str()) {
+            return Err(ClusterError::ReservedSharedGroupName(name));
+        }
+        if let Some(existing) = self.find_shared_group(&name).await? {
+            return Err(ClusterError::SharedGroupExists(existing));
+        }
+
+        polyio::create_dir_all(oneclient_common::paths::shared_group_dir(Some(&name))?).await?;
+        Ok(name)
+    }
+
     #[tracing::instrument(level = "debug", skip(self, on_progress))]
     pub async fn sync_from_shared(
         &self,
         cluster_id: ClusterId,
+        from: Option<&str>,
         include_worlds: bool,
         on_progress: impl Fn(&str, u64, u64) + Send + Sync,
     ) -> ClusterResult<SyncReport> {
         let cluster = self.get(cluster_id).await?;
-        if !cluster.uses_dedicated_dir() {
-            return Err(ClusterError::NotDedicated(cluster.name));
+        if cluster.dir_target == DirTarget::Shared(from.map(str::to_owned)) {
+            return Err(ClusterError::SameFolder(cluster.name));
+        }
+        if let Some(group) = cluster.missing_shared_group() {
+            return Err(ClusterError::SharedGroupMissing(group));
+        }
+        let source = oneclient_common::paths::shared_group_dir(from)?;
+        if let Some(group) = from.filter(|_| !source.is_dir()) {
+            return Err(ClusterError::SharedGroupMissing(group.to_string()));
         }
 
-        copy_from_shared(
-            &oneclient_common::paths::shared_minecraft_dir()?,
-            &cluster.dir()?,
-            include_worlds,
-            on_progress,
-        )
-        .await
+        copy_from_shared(&source, &cluster.game_dir()?, include_worlds, on_progress).await
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
@@ -611,6 +846,7 @@ async fn create_inner(
                 description: options.description.clone(),
                 tags: options.tags.clone(),
                 cover_path: None,
+                takes_bundles: false,
             },
         )
         .await;
@@ -643,6 +879,145 @@ async fn create_inner(
     let cluster = Cluster::try_from_row(row)?;
     crate::identity::write(cluster_path, &identity_of(&cluster)).await;
     Ok(cluster)
+}
+
+#[derive(Default)]
+struct Created {
+    row: Option<ClusterId>,
+    profile: Option<String>,
+}
+
+impl Created {
+    async fn undo(&self, db: &DbPool) {
+        if let Some(id) = self.row {
+            cluster_dao::delete_by_id(db, id).await.ok();
+        }
+        if let Some(profile) = &self.profile {
+            profile_dao::delete_by_name(db, profile).await.ok();
+        }
+    }
+}
+
+async fn duplicate_rows(
+    db: &DbPool,
+    source: &Cluster,
+    name: &str,
+    folder_name: &str,
+    created: &mut Created,
+) -> ClusterResult<Cluster> {
+    if let Some(source_profile) = source.setting_profile_name.as_deref()
+        && let Some(mut row) = profile_dao::get_by_name(db, source_profile).await?
+    {
+        row.name = folder_name.to_string();
+        created.profile = Some(profile_dao::upsert(db, &row).await?.name);
+    }
+    let profile_name = created.profile.clone();
+
+    let tags = encode_tags(&source.tags);
+    let row = cluster_dao::insert(
+        db,
+        &NewCluster {
+            name,
+            folder_name,
+            mc_version: &source.mc_version,
+            mc_loader: source.mc_loader as i64,
+            mc_loader_version: source.mc_loader_version.as_deref(),
+            setting_profile_name: profile_name.as_deref(),
+            stage: source.stage as i64,
+            kind: source.kind.as_i64(),
+            user_created: 1,
+            description: source.description.as_deref(),
+            tags: &tags,
+            cover_path: source.cover_path.as_deref(),
+        },
+    )
+    .await?;
+    created.row = Some(row.id);
+
+    if source.linked_modpack_hash.is_some() {
+        cluster_dao::update(
+            db,
+            row.id,
+            &ClusterPatch {
+                linked_modpack_hash: Some(source.linked_modpack_hash.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    if source.takes_bundles {
+        cluster_dao::set_takes_bundles(db, row.id).await?;
+    }
+    cluster_dao::copy_content_state(db, source.id, row.id).await?;
+
+    Cluster::try_from_row(
+        cluster_dao::get_by_id(db, row.id)
+            .await?
+            .ok_or(ClusterError::NotFound(row.id))?,
+    )
+}
+
+async fn copy_instance_files(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    on_progress: impl Fn(u64, u64) + Send + Sync,
+) -> ClusterResult<()> {
+    let mut files = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::new()];
+    while let Some(rel) = dirs.pop() {
+        polyio::create_dir_all(dst.join(&rel)).await?;
+        let mut entries = polyio::read_dir(src.join(&rel)).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let child = rel.join(entry.file_name());
+            if rel.as_os_str().is_empty()
+                && [
+                    crate::worlds::SAVES_DIR,
+                    oneclient_common::paths::INSTANCE_FILE,
+                    "logs",
+                    "crash-reports",
+                    "screenshots",
+                ]
+                .iter()
+                .any(|skip| entry.file_name().eq_ignore_ascii_case(skip))
+            {
+                continue;
+            }
+            let kind = entry.file_type().await?;
+            if kind.is_dir() {
+                dirs.push(child);
+            } else if kind.is_file() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let mod_jar = cfg!(windows)
+                    && rel.as_os_str().eq_ignore_ascii_case("mods")
+                    && (name.ends_with(".jar") || name.ends_with(".jar.disabled"));
+                files.push((child, mod_jar.then(|| entry.path())));
+            } else if kind.is_symlink()
+                && polyio::stat(entry.path())
+                    .await
+                    .is_ok_and(|meta| meta.is_file())
+            {
+                let target = polyio::read_link(entry.path())
+                    .await
+                    .ok()
+                    .filter(|target| target.is_absolute());
+                files.push((child, target));
+            }
+        }
+    }
+
+    let total = files.len() as u64;
+    on_progress(0, total);
+    for (done, (rel, target)) in files.iter().enumerate() {
+        let linked = match target {
+            Some(target) => polyio::symlink_file(target, dst.join(rel)).await.is_ok(),
+            None => false,
+        };
+        if !linked {
+            polyio::copy(src.join(rel), dst.join(rel)).await?;
+        }
+        on_progress(done as u64 + 1, total);
+    }
+    Ok(())
 }
 
 fn is_reserved_device_name(stem: &str) -> bool {
@@ -704,6 +1079,7 @@ fn identity_of(cluster: &Cluster) -> crate::identity::InstanceIdentity {
         description: cluster.description.clone(),
         tags: cluster.tags.clone(),
         cover_path: cluster.cover_path.clone(),
+        takes_bundles: cluster.takes_bundles,
     }
 }
 
@@ -729,25 +1105,32 @@ fn cap_folder_stem(name: &str) -> String {
         .collect()
 }
 
-async fn resolve_unique_folder_name(name: &str) -> ClusterResult<String> {
+async fn resolve_unique_folder_name(db: &DbPool, name: &str) -> ClusterResult<String> {
     let cluster_dir = oneclient_common::paths::clusters_dir()?;
-    let mut folder_name = name.to_string();
-    let mut path = cluster_dir.join(&folder_name);
+    let rows: std::collections::HashSet<String> = cluster_dao::list_all(db)
+        .await?
+        .into_iter()
+        .map(|row| row.folder_name.to_lowercase())
+        .chain(
+            profile_dao::list_all(db)
+                .await?
+                .into_iter()
+                .map(|row| row.name.to_lowercase()),
+        )
+        .collect();
+    Ok(unique_folder_name(name, |candidate| {
+        cluster_dir.join(candidate).exists() || rows.contains(&candidate.to_lowercase())
+    }))
+}
 
-    if path.exists() {
-        let mut which = 1;
-        loop {
-            let candidate = format!("{folder_name} ({which})");
-            path = cluster_dir.join(&candidate);
-            if !path.exists() {
-                folder_name = candidate;
-                break;
-            }
-            which += 1;
-        }
+fn unique_folder_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut candidate = name.to_string();
+    let mut which = 0;
+    while taken(&candidate) {
+        which += 1;
+        candidate = format!("{name} ({which})");
     }
-
-    Ok(folder_name)
+    candidate
 }
 
 #[tracing::instrument(level = "debug")]
@@ -764,7 +1147,7 @@ async fn ensure_content_dirs(cluster_path: &std::path::Path) -> ClusterResult<()
     Ok(())
 }
 
-const SYNCED_SETTINGS: [&str; 6] = [
+pub const SYNCED_SETTINGS: [&str; 6] = [
     "options.txt",
     "optionsof.txt",
     "optionsshaders.txt",
@@ -811,9 +1194,9 @@ async fn copy_from_shared(
         on_progress(&format!("Syncing {name}"), done, total);
         let src = shared.join(name);
         if src.is_dir() {
-            polyio::copy_dir(&src, &dest.join(name), &[]).await?;
+            polyio::copy_dir_replacing(&src, &dest.join(name), &[]).await?;
         } else if src.is_file() {
-            polyio::copy(&src, dest.join(name)).await?;
+            polyio::copy_replacing(&src, dest.join(name)).await?;
         }
         done += 1;
     }
@@ -872,9 +1255,229 @@ pub struct SyncReport {
 #[cfg(test)]
 mod tests {
     use super::{
-        COVER_MAX_EDGE, ClusterManager, cap_folder_stem, copy_from_shared, is_cover_file,
-        shrink_cover,
+        COVER_MAX_EDGE, ClusterManager, Created, cap_folder_stem, copy_from_shared,
+        copy_instance_files, duplicate_rows, is_cover_file, shrink_cover, unique_folder_name,
     };
+    use crate::cluster::Cluster;
+    use oneclient_db::dao::{cluster as cluster_dao, setting_profile as profile_dao};
+    use oneclient_db::models::SettingProfileRow;
+    use oneclient_db::models::{ClusterPatch, NewCluster};
+
+    #[tokio::test]
+    async fn a_duplicate_matches_its_source_and_undo_removes_only_the_copy() {
+        let dir = polyio::tempdir().await.expect("db dir");
+        let db = oneclient_db::connect(dir.dir_path().join("test.db"))
+            .await
+            .unwrap();
+        profile_dao::upsert(
+            &db,
+            &SettingProfileRow {
+                name: "Foo".into(),
+                java_path: None,
+                resolution: None,
+                force_fullscreen: Some(1),
+                mem_max: Some(6144),
+                launch_args: None,
+                game_args: None,
+                launch_env: None,
+                hook_pre: None,
+                hook_wrapper: None,
+                hook_post: None,
+                os_extra: None,
+                browser_update_mode: None,
+                copy_mod_files: None,
+            },
+        )
+        .await
+        .unwrap();
+        let row = cluster_dao::insert(
+            &db,
+            &NewCluster {
+                name: "Foo",
+                folder_name: "Foo",
+                mc_version: "1.21.1",
+                mc_loader: 1,
+                mc_loader_version: Some("0.16.0"),
+                setting_profile_name: Some("Foo"),
+                stage: 2,
+                kind: 2,
+                user_created: 0,
+                description: Some("desc"),
+                tags: r#"["pvp"]"#,
+                cover_path: Some("cover-1.png"),
+            },
+        )
+        .await
+        .unwrap();
+        cluster_dao::update(
+            &db,
+            row.id,
+            &ClusterPatch {
+                linked_modpack_hash: Some(Some("pack".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        cluster_dao::set_takes_bundles(&db, row.id).await.unwrap();
+        sqlx::query("INSERT INTO cluster_flags (cluster_id, key, value) VALUES (?, 'k', 'v')")
+            .bind(row.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let source =
+            Cluster::try_from_row(cluster_dao::get_by_id(&db, row.id).await.unwrap().unwrap())
+                .unwrap();
+
+        let mut created = Created::default();
+        let copy = duplicate_rows(&db, &source, "Foo (Copy)", "Foo (1)", &mut created)
+            .await
+            .unwrap();
+
+        assert_eq!(copy.name, "Foo (Copy)");
+        assert_eq!(copy.folder_name, "Foo (1)");
+        assert_eq!(copy.setting_profile_name.as_deref(), Some("Foo (1)"));
+        assert_eq!(
+            (
+                copy.mc_version.as_str(),
+                copy.mc_loader,
+                copy.mc_loader_version.as_deref()
+            ),
+            (
+                source.mc_version.as_str(),
+                source.mc_loader,
+                source.mc_loader_version.as_deref()
+            )
+        );
+        assert_eq!((copy.stage, copy.kind), (source.stage, source.kind));
+        assert_eq!(copy.description, source.description);
+        assert_eq!(copy.tags, source.tags);
+        assert_eq!(copy.cover_path, source.cover_path);
+        assert_eq!(copy.linked_modpack_hash.as_deref(), Some("pack"));
+        assert!(copy.takes_bundles);
+        assert!(copy.user_created);
+        let profile = profile_dao::get_by_name(&db, "Foo (1)")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(profile.mem_max, Some(6144));
+        let flags: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM cluster_flags WHERE cluster_id = ?")
+                .bind(copy.id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(flags, 1);
+
+        created.undo(&db).await;
+
+        assert!(
+            cluster_dao::get_by_id(&db, copy.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            profile_dao::get_by_name(&db, "Foo (1)")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cluster_dao::get_by_id(&db, source.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            profile_dao::get_by_name(&db, "Foo")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicating_copies_everything_but_worlds_and_counts_each_file() {
+        let src = polyio::tempdir().await.expect("src dir");
+        let dst = polyio::tempdir().await.expect("dst dir");
+        let (src, dst) = (src.dir_path(), dst.dir_path());
+        for path in [
+            "options.txt",
+            "mods/a.jar",
+            "config/deep/b.json",
+            "saves/World/level.dat",
+            ".instance.json",
+            "logs/latest.log",
+            "crash-reports/crash.txt",
+            "screenshots/shot.png",
+        ] {
+            let path = src.join(path);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(path, b"x".to_vec()).await.unwrap();
+        }
+        polyio::create_dir_all(src.join("resourcepacks"))
+            .await
+            .unwrap();
+        let store = polyio::tempdir().await.expect("store dir");
+        let cached = store.dir_path().join("cached.jar");
+        polyio::write(&cached, b"x".to_vec()).await.unwrap();
+        polyio::symlink_file(&cached, src.join("mods/linked.jar"))
+            .await
+            .unwrap();
+
+        let steps = std::sync::Mutex::new(Vec::new());
+        copy_instance_files(src, dst, |done, total| {
+            steps.lock().unwrap().push((done, total))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            steps.into_inner().unwrap(),
+            vec![(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)]
+        );
+        assert!(dst.join("options.txt").is_file());
+        assert!(dst.join("mods/a.jar").is_file());
+        #[cfg(unix)]
+        assert_eq!(
+            polyio::read_link(dst.join("mods/linked.jar"))
+                .await
+                .unwrap(),
+            cached
+        );
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            for rel in ["mods/a.jar", "config/deep/b.json"] {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(src.join(rel))
+                    .unwrap()
+                    .write_all(b"y")
+                    .unwrap();
+            }
+            assert_eq!(std::fs::read(dst.join("mods/a.jar")).unwrap(), b"xy");
+            assert_eq!(std::fs::read(dst.join("config/deep/b.json")).unwrap(), b"x");
+            assert!(dst.join("mods/linked.jar").is_file());
+        }
+        assert!(dst.join("config/deep/b.json").is_file());
+        assert!(dst.join("resourcepacks").is_dir());
+        for skipped in ["saves", "logs", "crash-reports", "screenshots"] {
+            assert!(!dst.join(skipped).exists());
+        }
+        assert!(!dst.join(".instance.json").exists());
+    }
+
+    #[test]
+    fn a_folder_left_by_a_row_differing_only_in_case_is_taken() {
+        let rows = ["pack".to_string(), "pack (1)".to_string()];
+        let taken = |candidate: &str| rows.contains(&candidate.to_lowercase());
+        assert_eq!(unique_folder_name("Pack", taken), "Pack (2)");
+        assert_eq!(unique_folder_name("Other", taken), "Other");
+    }
 
     #[tokio::test]
     async fn syncing_overwrites_settings_but_never_an_existing_world() {
@@ -939,6 +1542,47 @@ mod tests {
         assert!(!dest.join("saves/New/session.lock").exists());
         assert!(!dest.join("saves/junk").exists());
         assert!(!dest.join("screenshots").exists());
+    }
+
+    #[tokio::test]
+    async fn syncing_replaces_read_only_files_already_in_the_cluster() {
+        let shared = polyio::tempdir().await.expect("shared dir");
+        let dest = polyio::tempdir().await.expect("dest dir");
+        let (shared, dest) = (shared.dir_path(), dest.dir_path());
+        let pack = "config/skyblocker/item-repo/.git/objects/pack/pack-1.pack";
+
+        let set_read_only = |path: &std::path::Path, read_only: bool| {
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(read_only);
+            std::fs::set_permissions(path, perms).unwrap();
+        };
+        for (root, body) in [(shared, "shared"), (dest, "mine")] {
+            let path = root.join(pack);
+            polyio::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            polyio::write(&path, body.as_bytes().to_vec())
+                .await
+                .unwrap();
+            set_read_only(&path, true);
+        }
+
+        let result = copy_from_shared(shared, dest, false, |_, _, _| {}).await;
+
+        let copied = std::fs::read_to_string(dest.join(pack));
+        let original = std::fs::read_to_string(shared.join(pack));
+        let leftovers: Vec<_> = std::fs::read_dir(dest.join(pack).parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        set_read_only(&shared.join(pack), false);
+        set_read_only(&dest.join(pack), false);
+
+        result.unwrap();
+        assert_eq!(copied.unwrap(), "shared");
+        assert_eq!(original.unwrap(), "shared");
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("pack-1.pack")]);
     }
 
     #[tokio::test]

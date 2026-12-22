@@ -1,13 +1,11 @@
-use std::time::Duration;
-
 use freya::prelude::*;
 use oneclient_events::Answer;
 
 use crate::components::{Button, Icon, IconType, OverlayPopup};
-use crate::hooks::{use_dispatch, use_notifications_snapshot};
+use crate::hooks::{use_dispatch, use_hold_countdown, use_notifications_snapshot};
 use crate::i18n::t;
 use crate::microsoft_java::{MICROSOFT_JAVA_CHOICE_INSTALL, MICROSOFT_JAVA_CHOICE_NEVER};
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 
 const HOLD_SECONDS: u8 = 3;
@@ -19,36 +17,13 @@ impl Component for MicrosoftJavaPromptOverlay {
     fn render(&self) -> impl IntoElement {
         let snapshot = use_notifications_snapshot();
         let dispatch = use_dispatch();
-        let remaining = use_state(|| HOLD_SECONDS);
 
         let showing = snapshot
             .pending_prompt
             .as_ref()
             .is_some_and(|prompt| prompt.has_choice(MICROSOFT_JAVA_CHOICE_INSTALL));
 
-        use_side_effect_with_deps(&showing, move |&showing| {
-            let mut remaining = remaining;
-
-            if !showing {
-                remaining.set(HOLD_SECONDS);
-                return;
-            }
-
-            spawn(async move {
-                let mut remaining = remaining;
-                for step in (0..HOLD_SECONDS).rev() {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-
-                    // Re-armed while this was sleeping so a newer prompt owns the
-                    // hold now and this countdown is stale
-                    if { *remaining.peek() } != step + 1 {
-                        return;
-                    }
-
-                    remaining.set(step);
-                }
-            });
-        });
+        let held = use_hold_countdown(HOLD_SECONDS, showing.then_some(()));
 
         let Some(prompt) = snapshot.pending_prompt.clone() else {
             return rect().into_element();
@@ -58,7 +33,6 @@ impl Component for MicrosoftJavaPromptOverlay {
             return rect().into_element();
         }
 
-        let held = *remaining.read();
         let locked = held > 0;
 
         let dismiss_label = prompt
@@ -98,7 +72,7 @@ impl Component for MicrosoftJavaPromptOverlay {
                             .max_width(Size::window_percent(90.))
                             .spacing(14.)
                             .padding(Gaps::new_all(20.))
-                            .corner_radius(CornerRadius::new_all(14.))
+                            .corner_radius(rounded(14.))
                             .background(colors::card())
                             .border(border_all_color(1., colors::component_border()))
                             .child(
@@ -114,7 +88,7 @@ impl Component for MicrosoftJavaPromptOverlay {
                                     .child(
                                         label()
                                             .text(prompt.title.clone())
-                                            .font_size(16.)
+                                            .font_size(text_size(16.))
                                             .font_weight(FontWeight::SEMI_BOLD)
                                             .color(colors::fg_primary()),
                                     ),
@@ -122,7 +96,7 @@ impl Component for MicrosoftJavaPromptOverlay {
                             .child(
                                 label()
                                     .text(prompt.question.clone())
-                                    .font_size(12.)
+                                    .font_size(text_size(12.))
                                     .max_lines(6)
                                     .width(Size::fill())
                                     .color(colors::fg_secondary()),
@@ -140,7 +114,7 @@ impl Component for MicrosoftJavaPromptOverlay {
                                             } else {
                                                 String::new()
                                             })
-                                            .font_size(12.)
+                                            .font_size(text_size(12.))
                                             .color(colors::fg_secondary()),
                                     )
                                     .child(

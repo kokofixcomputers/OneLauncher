@@ -77,6 +77,7 @@ pub struct LinkedArtifactRow {
     pub display_name: Option<String>,
     pub display_version: Option<String>,
     pub published_at: Option<String>,
+    pub added_at: Option<String>,
 }
 
 // used for resourcepacks and shaders
@@ -109,6 +110,14 @@ pub struct ClusterDependencyEdgeRow {
 	pub dependency_project_id: String,
 	pub dependency_version_id: String,
 	pub kind: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ClusterReleaseIdentityRow {
+    pub hash: String,
+    pub provider: i64,
+    pub project_id: String,
+    pub version_id: String,
 }
 
 /// A release the cluster has installed whose dependency list was never

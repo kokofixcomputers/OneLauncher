@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use freya::prelude::*;
-use oneclient_common::domain::{GameLoader, ProviderId};
-use oneclient_core::{ExternalDetection, ExternalInstance, FlaggedImportMod, GameVersionKind};
+use oneclient_common::domain::GameLoader;
+use oneclient_core::{
+    ExternalDetection, ExternalInstance, FlaggedImportMod, GameVersionKind, ImportAlternative,
+};
 
 use super::details::DetailsState;
 use crate::hooks::GameVersion;
@@ -50,6 +52,7 @@ pub enum TypeChoice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ImportSource {
     File,
+    Code,
     Launcher,
 }
 
@@ -59,30 +62,7 @@ pub enum ImportMode {
     Improve,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub enum ModDecision {
-    Keep,
-    Remove,
-    Replace {
-        provider: ProviderId,
-        project_id: String,
-    },
-}
-
-pub type DecisionKey = (PathBuf, String);
-
-pub fn decision_for(
-    decisions: &HashMap<DecisionKey, ModDecision>,
-    game_dir: &Path,
-    flagged: &FlaggedImportMod,
-) -> ModDecision {
-    decisions
-        .get(&(game_dir.to_path_buf(), flagged.hash.clone()))
-        .cloned()
-        .unwrap_or_else(|| default_decision(flagged))
-}
-
-fn default_decision(flagged: &FlaggedImportMod) -> ModDecision {
+pub fn default_replacement(flagged: &FlaggedImportMod) -> Option<&ImportAlternative> {
     flagged
         .alternatives
         .iter()
@@ -93,10 +73,6 @@ fn default_decision(flagged: &FlaggedImportMod) -> ModDecision {
                 .iter()
                 .find(|alternative| alternative.resolved.version_number.is_some())
         })
-        .map_or(ModDecision::Keep, |alternative| ModDecision::Replace {
-            provider: alternative.resolved.provider,
-            project_id: alternative.resolved.project_id.clone(),
-        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,10 +81,11 @@ pub enum ModpackOrigin {
     File,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FolderChoice {
     Shared,
     Dedicated,
+    Custom(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,6 +98,15 @@ pub enum LoaderChoice {
 
 impl LoaderChoice {
     pub const ALL: [Self; 4] = [Self::Fabric, Self::Forge, Self::NeoForge, Self::Vanilla];
+
+    pub fn of(loader: GameLoader) -> Self {
+        match loader {
+            GameLoader::Forge => Self::Forge,
+            GameLoader::NeoForge => Self::NeoForge,
+            GameLoader::Vanilla => Self::Vanilla,
+            GameLoader::Fabric | GameLoader::Quilt | GameLoader::Ornithe => Self::Fabric,
+        }
+    }
 
     pub fn primary(self) -> GameLoader {
         match self {
@@ -162,6 +148,16 @@ impl LoaderChoice {
         }
     }
 
+    pub fn resolve_exact(
+        self,
+        available: &[GameLoader],
+        exact: Option<GameLoader>,
+    ) -> Option<GameLoader> {
+        exact
+            .filter(|loader| Self::of(*loader) == self && available.contains(loader))
+            .or_else(|| self.resolve(available))
+    }
+
     pub fn resolve(self, available: &[GameLoader]) -> Option<GameLoader> {
         match self {
             Self::Vanilla => Some(GameLoader::Vanilla),
@@ -193,7 +189,6 @@ pub enum Step {
     ImportSource,
     ImportMode,
     Import,
-    ImportReview,
 }
 
 impl Step {
@@ -209,7 +204,6 @@ impl Step {
             Self::ImportSource => t("oneclient.clusters.instance.model.step.source"),
             Self::ImportMode => t("oneclient.clusters.instance.model.step.import_mode"),
             Self::Import => t("oneclient.clusters.instance.model.step.import"),
-            Self::ImportReview => t("oneclient.clusters.instance.model.step.import_review"),
         }
     }
 }
@@ -223,6 +217,13 @@ const ONECLIENT_STEPS: [Step; 5] = [
 ];
 const SCRATCH_STEPS: [Step; 4] = [Step::Type, Step::Version, Step::Loader, Step::Customize];
 const MODPACK_STEPS: [Step; 2] = [Step::Type, Step::Modpack];
+const MODPACK_FILE_STEPS: [Step; 3] = [Step::Type, Step::Modpack, Step::ImportMode];
+const MODPACK_IMPROVE_STEPS: [Step; 4] = [
+    Step::Type,
+    Step::Modpack,
+    Step::ImportMode,
+    Step::Bundles,
+];
 const IMPORT_FILE_STEPS: [Step; 2] = [Step::Type, Step::ImportSource];
 const IMPORT_STEPS: [Step; 4] = [
     Step::Type,
@@ -235,15 +236,28 @@ const IMPROVE_STEPS: [Step; 5] = [
     Step::ImportSource,
     Step::ImportMode,
     Step::Import,
-    Step::ImportReview,
+    Step::Bundles,
 ];
 
-pub fn step_order(choice: TypeChoice, source: ImportSource, mode: ImportMode) -> &'static [Step] {
+pub fn improves(steps: &[Step], mode: ImportMode) -> bool {
+    mode == ImportMode::Improve && steps.contains(&Step::ImportMode)
+}
+
+pub fn step_order(
+    choice: TypeChoice,
+    source: ImportSource,
+    mode: ImportMode,
+    origin: ModpackOrigin,
+) -> &'static [Step] {
     match (choice, source, mode) {
         (TypeChoice::OneClient, _, _) => &ONECLIENT_STEPS,
         (TypeChoice::Scratch, _, _) => &SCRATCH_STEPS,
-        (TypeChoice::Modpack, _, _) => &MODPACK_STEPS,
-        (TypeChoice::Import, ImportSource::File, _) => &IMPORT_FILE_STEPS,
+        (TypeChoice::Modpack, _, mode) => match (origin, mode) {
+            (ModpackOrigin::Browse, _) => &MODPACK_STEPS,
+            (ModpackOrigin::File, ImportMode::AsIs) => &MODPACK_FILE_STEPS,
+            (ModpackOrigin::File, ImportMode::Improve) => &MODPACK_IMPROVE_STEPS,
+        },
+        (TypeChoice::Import, ImportSource::File | ImportSource::Code, _) => &IMPORT_FILE_STEPS,
         (TypeChoice::Import, ImportSource::Launcher, ImportMode::AsIs) => &IMPORT_STEPS,
         (TypeChoice::Import, ImportSource::Launcher, ImportMode::Improve) => &IMPROVE_STEPS,
     }
@@ -255,6 +269,7 @@ pub struct VersionRow {
     pub meta: String,
     pub badge: Option<String>,
     pub date: String,
+    pub loader: Option<GameLoader>,
 }
 
 #[derive(Clone)]
@@ -288,14 +303,26 @@ impl VersionList {
                     meta: String::new(),
                     badge: (!entry.kind.is_release()).then(|| entry.kind.label().to_string()),
                     date: entry.released.clone(),
+                    loader: None,
                 })
             }
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VersionCheck {
+    Running,
+    Done(usize, usize),
+    Failed,
+}
+
 #[derive(Clone, Copy)]
 pub struct Wizard {
+    pub exact_loader: Option<GameLoader>,
+    pub migrate_loader: Option<GameLoader>,
+    pub migrate_source: Option<i64>,
+    pub checks: State<HashMap<(String, GameLoader), VersionCheck>>,
     pub step: State<usize>,
     pub choice: State<TypeChoice>,
     pub version: State<Option<String>>,
@@ -303,15 +330,67 @@ pub struct Wizard {
     pub query: State<String>,
     pub loader: State<LoaderChoice>,
     pub loader_version: State<Option<String>>,
-    pub declined: State<Option<HashSet<String>>>,
+    pub picked: State<Option<HashSet<String>>>,
+    pub editing: State<Option<String>>,
     pub modpack_origin: State<ModpackOrigin>,
     pub import_source: State<ImportSource>,
+    pub share_code: State<String>,
     /// Instances ticked on the import step, in the order they were ticked
     pub import_chosen: State<Vec<ExternalInstance>>,
     /// Installs the user pointed at by hand (portable launchers)
     pub import_extra: State<Vec<ExternalDetection>>,
     pub import_mode: State<ImportMode>,
-    pub import_decisions: State<HashMap<DecisionKey, ModDecision>>,
+    pub bundle_page: State<usize>,
+    pub import_picked: State<HashMap<PathBuf, HashSet<String>>>,
+    pub import_bundles: State<HashMap<PathBuf, Vec<String>>>,
+    pub finishing: State<bool>,
+    pub modpack_file: State<Option<PathBuf>>,
     pub folder: State<FolderChoice>,
     pub details: DetailsState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_modpack_file_offers_the_improve_bundles() {
+        let modpack =
+            |origin, mode| step_order(TypeChoice::Modpack, ImportSource::File, mode, origin);
+
+        assert!(modpack(ModpackOrigin::Browse, ImportMode::Improve) == MODPACK_STEPS);
+        assert!(modpack(ModpackOrigin::File, ImportMode::AsIs) == MODPACK_FILE_STEPS);
+        assert!(modpack(ModpackOrigin::File, ImportMode::Improve) == MODPACK_IMPROVE_STEPS);
+    }
+
+    #[test]
+    fn only_the_improve_flows_pick_bundles_per_import() {
+        assert!(improves(&MODPACK_IMPROVE_STEPS, ImportMode::Improve));
+        assert!(improves(&IMPROVE_STEPS, ImportMode::Improve));
+        assert!(!improves(&ONECLIENT_STEPS, ImportMode::Improve));
+        assert!(!improves(&IMPORT_STEPS, ImportMode::AsIs));
+        assert!(!improves(&MODPACK_FILE_STEPS, ImportMode::AsIs));
+    }
+
+    #[test]
+    fn an_ornithe_invite_stays_ornithe_in_the_wizard() {
+        let choice = LoaderChoice::of(GameLoader::Ornithe);
+
+        assert_eq!(
+            choice.resolve(&[GameLoader::Forge, GameLoader::Ornithe]),
+            Some(GameLoader::Ornithe)
+        );
+        assert_eq!(
+            choice.resolve_exact(
+                &[GameLoader::Fabric, GameLoader::Ornithe],
+                Some(GameLoader::Ornithe),
+            ),
+            Some(GameLoader::Ornithe)
+        );
+        assert_eq!(
+            LoaderChoice::Forge
+                .resolve_exact(&[GameLoader::Forge], Some(GameLoader::Ornithe)),
+            Some(GameLoader::Forge)
+        );
+    }
 }

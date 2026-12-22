@@ -4,23 +4,25 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use oneclient_cluster::{Cluster, ClusterUpdate};
+use oneclient_cluster::{Cluster, ClusterKind, ClusterUpdate};
 use oneclient_common::domain::ProviderId;
 use oneclient_common::patch::Patch;
 use oneclient_content::modpacks::{self, ModpackInstallReport, ModpackRelease, WantedFile};
 use oneclient_content::packages::store::artifact_absolute_path;
 use oneclient_content::packages::{
-    PackageStore, ResolvedAlternative, fetch_explanation, load_bad_mods, resolve_alternatives,
+    BadModList, PackageStore, ResolvedAlternative, fetch_explanation, load_bad_mods,
+    resolve_alternatives,
 };
 use oneclient_content::{ContentCtx, ContentError};
 use oneclient_db::dao::artifact as artifact_dao;
 use oneclient_db::dao::cluster_bundle as bundle_dao;
-use oneclient_db::models::OverrideType;
+use oneclient_db::models::{ClusterRow, OverrideType};
 use oneclient_events::GroupedProgressSession;
 
 use super::modpack::{
     ModpackCluster, ModpackSource, PreparedModpack, fetch_project, prepare_modpack,
 };
+use super::{can_migrate_manually, loader_version_offered};
 use crate::LauncherResult;
 use crate::state::LauncherState;
 
@@ -100,7 +102,9 @@ impl PreparedImport {
 
     #[must_use]
     pub fn target_bundle_name(&self, existing: ExistingPack) -> &str {
-        if existing == ExistingPack::KeepBoth && self.previous.is_some() && self.existing().is_some()
+        if existing == ExistingPack::KeepBoth
+            && self.previous.is_some()
+            && self.existing().is_some()
         {
             &self.separate_bundle_name
         } else {
@@ -136,7 +140,9 @@ pub async fn prepare_modpack_import(
         }
     };
 
-    if manifest.mc_version != cluster.mc_version || manifest.loader != cluster.mc_loader {
+    if manifest.mc_version != cluster.mc_version
+        || !can_migrate_manually(manifest.loader, cluster.mc_loader)
+    {
         return Err(invalid(format!(
             "{} needs Minecraft {} with {}, but {} uses Minecraft {} with {}.",
             pack_name(&prepared, release.as_ref()),
@@ -185,7 +191,16 @@ pub async fn prepare_modpack_import(
     };
     let taken: HashSet<&str> = packs.iter().map(|pack| pack.bundle_name.as_str()).collect();
     let separate_bundle_name = modpacks::separate_bundle_name(&bundle_name, &taken);
-    let loader = loader_plan(&cluster, manifest.loader_version.as_deref());
+    let needed = match manifest.loader_version.as_deref() {
+        Some(version)
+            if loader_version_offered(state, &cluster.mc_version, cluster.mc_loader, version)
+                .await =>
+        {
+            Some(version)
+        }
+        _ => None,
+    };
+    let loader = loader_plan(&cluster, needed);
     let shared_game_dir = !cluster.uses_dedicated_dir();
     let flagged = screen(&prepared, cluster_id, &content).await;
 
@@ -258,6 +273,7 @@ pub async fn import_modpack_into_cluster(
     let install = || {
         modpacks::install_modpack(
             &import.prepared.archive_path,
+            Some(&import.prepared.artifact_hash),
             manifest,
             cluster_id,
             bundle_name,
@@ -279,7 +295,10 @@ pub async fn import_modpack_into_cluster(
                 match remove_pack(state, &cluster, bundle_name, &content).await {
                     Ok(failed) if failed.is_empty() => {}
                     Ok(failed) => {
-                        tracing::warn!(failed = failed.len(), "could not undo every file of a failed import");
+                        tracing::warn!(
+                            failed = failed.len(),
+                            "could not undo every file of a failed import"
+                        );
                     }
                     Err(undo) => {
                         tracing::warn!(error = %undo, "could not undo a failed import");
@@ -575,7 +594,9 @@ async fn refuse_while_shared_game_runs(
         return Ok(());
     }
     for other in state.clusters.list().await? {
-        if other.id != cluster.id && !other.uses_dedicated_dir() && state.games.is_active(other.id)
+        if other.id != cluster.id
+            && other.shares_dir_with(cluster)
+            && state.games.is_active(other.id)
         {
             return Err(invalid(format!(
                 "Close Minecraft in {} first. It uses the same game folder as {}.",
@@ -649,7 +670,7 @@ fn loader_plan(cluster: &Cluster, needed: Option<&str>) -> LoaderPlan {
     match cluster.mc_loader_version.as_deref() {
         None => LoaderPlan::Keep,
         Some(current) if modpacks::is_newer_version(needed, current) => {
-            if cluster.uses_bundles() {
+            if cluster.kind == ClusterKind::OneClient {
                 LoaderPlan::Behind {
                     current: current.to_string(),
                     needed: needed.to_string(),
@@ -674,7 +695,7 @@ async fn shared_elsewhere(
         return Ok(None);
     }
     for other in state.clusters.list().await? {
-        if other.id == cluster.id || other.uses_dedicated_dir() {
+        if other.id == cluster.id || !other.shares_dir_with(cluster) {
             continue;
         }
         if read_imported(&other)
@@ -738,19 +759,6 @@ async fn screen(
     if list.bad_mods.is_empty() {
         return Vec::new();
     }
-
-    let bundled = match modpacks::bundled_mods(&prepared.archive_path, &prepared.manifest).await {
-        Ok(bundled) => bundled,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not read the jars bundled in the modpack");
-            Vec::new()
-        }
-    };
-    let flagged = modpacks::screen_modpack(&list, &prepared.manifest, &bundled, content).await;
-    if flagged.is_empty() {
-        return Vec::new();
-    }
-
     let cluster = match PackageStore::get_cluster(cluster_id, content).await {
         Ok(cluster) => Some(cluster),
         Err(err) => {
@@ -758,11 +766,27 @@ async fn screen(
             None
         }
     };
-    let cluster = cluster.as_ref();
+    flag_pack_mods(&list, prepared, cluster.as_ref(), content).await
+}
+
+pub(crate) async fn flag_pack_mods(
+    list: &BadModList,
+    prepared: &PreparedModpack,
+    target: Option<&ClusterRow>,
+    content: &ContentCtx,
+) -> Vec<FlaggedPackMod> {
+    let bundled = match modpacks::bundled_mods(&prepared.archive_path, &prepared.manifest).await {
+        Ok(bundled) => bundled,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not read the jars bundled in the modpack");
+            Vec::new()
+        }
+    };
+    let flagged = modpacks::screen_modpack(list, &prepared.manifest, &bundled, content).await;
 
     futures_util::future::join_all(flagged.into_iter().map(|file| async move {
         let alternatives = async {
-            match cluster {
+            match target {
                 Some(cluster) => resolve_alternatives(file.entry, cluster, content).await,
                 None => Vec::new(),
             }
@@ -909,6 +933,8 @@ mod tests {
             description: None,
             tags: Vec::new(),
             cover_path: None,
+            dir_target: Default::default(),
+            takes_bundles: false,
         }
     }
 
@@ -948,7 +974,11 @@ mod tests {
                 },
                 instance_name: "Pack".to_string(),
                 flagged: None,
+                unlisted: Vec::new(),
+                mods_unchecked: false,
+                mods_unconfirmed: 0,
                 share: None,
+                choices: Default::default(),
             },
             cluster_id: 1,
             cluster_name: "Cluster".to_string(),

@@ -10,7 +10,7 @@ pub async fn get_by_id(pool: &SqlitePool, id: i64) -> Result<Option<ClusterRow>,
 		SELECT
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path
+			kind, user_created, description, tags, cover_path, takes_bundles
 		FROM clusters
 		WHERE id = ?
 		"#,
@@ -30,7 +30,7 @@ pub async fn get_by_folder_name(
 		SELECT
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path
+			kind, user_created, description, tags, cover_path, takes_bundles
 		FROM clusters
 		WHERE folder_name = ?
 		"#,
@@ -47,7 +47,7 @@ pub async fn list_all(pool: &SqlitePool) -> Result<Vec<ClusterRow>, sqlx::Error>
 		SELECT
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path
+			kind, user_created, description, tags, cover_path, takes_bundles
 		FROM clusters
 		ORDER BY last_played IS NULL, last_played DESC, name ASC
 		"#
@@ -67,7 +67,7 @@ pub async fn find_by_version_loader(
 		SELECT
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path
+			kind, user_created, description, tags, cover_path, takes_bundles
 		FROM clusters
 		WHERE mc_version = ? AND mc_loader = ? AND user_created = 0
 		LIMIT 1
@@ -122,7 +122,7 @@ pub async fn insert(pool: &SqlitePool, new: &NewCluster<'_>) -> Result<ClusterRo
 		RETURNING
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path
+			kind, user_created, description, tags, cover_path, takes_bundles
 		"#,
         new.name,
         new.folder_name,
@@ -181,7 +181,7 @@ pub async fn update(
 		RETURNING
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path
+			kind, user_created, description, tags, cover_path, takes_bundles
 		"#,
         name,
         setting_profile_name,
@@ -223,7 +223,7 @@ pub async fn migrate_version_if_unchanged(
 		RETURNING
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path
+			kind, user_created, description, tags, cover_path, takes_bundles
 		"#,
     )
     .bind(migration.mc_version)
@@ -250,7 +250,7 @@ pub async fn set_stage(pool: &SqlitePool, id: i64, stage: i64) -> Result<Cluster
 		RETURNING
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path
+			kind, user_created, description, tags, cover_path, takes_bundles
 		"#,
         stage,
         id
@@ -259,9 +259,25 @@ pub async fn set_stage(pool: &SqlitePool, id: i64, stage: i64) -> Result<Cluster
     .await
 }
 
+pub async fn set_takes_bundles(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE clusters SET takes_bundles = 1 WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn touch_last_played(pool: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    set_last_played(pool, id, Some(&Utc::now().to_rfc3339())).await
+}
+
+pub async fn set_last_played(
+    pool: impl sqlx::SqliteExecutor<'_>,
+    id: i64,
+    at: Option<&str>,
+) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE clusters SET last_played = ? WHERE id = ?")
-        .bind(Utc::now().to_rfc3339())
+        .bind(at)
         .bind(id)
         .execute(pool)
         .await?;
@@ -269,7 +285,7 @@ pub async fn touch_last_played(pool: &SqlitePool, id: i64) -> Result<(), sqlx::E
 }
 
 pub async fn add_playtime(
-    pool: &SqlitePool,
+    pool: impl sqlx::SqliteExecutor<'_>,
     id: i64,
     seconds: i64,
 ) -> Result<ClusterRow, sqlx::Error> {
@@ -285,7 +301,7 @@ pub async fn add_playtime(
 		RETURNING
 			id, name, folder_name, setting_profile_name, mc_version, mc_loader,
 			stage, mc_loader_version, created_at, last_played, overall_played, linked_modpack_hash,
-			kind, user_created, description, tags, cover_path
+			kind, user_created, description, tags, cover_path, takes_bundles
 		"#,
         seconds,
         now,
@@ -360,6 +376,35 @@ pub async fn reset_content_state(
     tx.commit().await
 }
 
+pub async fn copy_content_state(pool: &SqlitePool, from: i64, to: i64) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for statement in [
+        r#"INSERT INTO cluster_artifacts (cluster_id, hash, cluster_file_name, enabled, bundle_name, bundle_version_id, package_id, installed_at, seen_status, added_at)
+        SELECT ?, hash, cluster_file_name, enabled, bundle_name, bundle_version_id, package_id, installed_at, seen_status, added_at FROM cluster_artifacts WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_bundle_overrides (cluster_id, bundle_name, package_id, override_type)
+        SELECT ?, bundle_name, package_id, override_type FROM cluster_bundle_overrides WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_optional_mods (cluster_id, bundle_name, package_id, bundle_version_id, seen_status, queued_at)
+        SELECT ?, bundle_name, package_id, bundle_version_id, seen_status, queued_at FROM cluster_optional_mods WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_bundle_type_opt_outs (cluster_id, bundle_name, content_type)
+        SELECT ?, bundle_name, content_type FROM cluster_bundle_type_opt_outs WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_bundle_choices (cluster_id, bundle_name, accepted)
+        SELECT ?, bundle_name, accepted FROM cluster_bundle_choices WHERE cluster_id = ?"#,
+        r#"INSERT INTO cluster_flags (cluster_id, key, value)
+        SELECT ?, key, value FROM cluster_flags WHERE cluster_id = ?"#,
+        r#"INSERT INTO browser_package_updates (cluster_id, hash, provider, project_id, installed_version_id, installed_version_name, latest_version_id, latest_version_name, display_name, checked_at, skipped)
+        SELECT ?, hash, provider, project_id, installed_version_id, installed_version_name, latest_version_id, latest_version_name, display_name, checked_at, skipped FROM browser_package_updates WHERE cluster_id = ?"#,
+        r#"INSERT INTO release_migration_waitlist (target_cluster_id, provider, project_id, content_type, source_hash, display_name, added_at, expires_at, enabled)
+        SELECT ?, provider, project_id, content_type, source_hash, display_name, added_at, expires_at, enabled FROM release_migration_waitlist WHERE target_cluster_id = ?"#,
+    ] {
+        sqlx::query(statement)
+            .bind(to)
+            .bind(from)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +438,71 @@ mod tests {
         )
         .await
         .expect("insert cluster")
+    }
+
+    #[tokio::test]
+    async fn copying_content_state_leaves_the_source_untouched() {
+        let pool = pool().await;
+        let source = seed(&pool, "1.21.1", "Source").await;
+        let copy = seed(&pool, "1.21.1", "Copy").await;
+        for statement in [
+            "INSERT INTO artifacts (hash, content_type, path, file_name) VALUES ('h', 1, 'p', 'f.jar')",
+            "INSERT INTO cluster_artifacts (cluster_id, hash, cluster_file_name, enabled) VALUES (?, 'h', 'f.jar', 0)",
+            "INSERT INTO cluster_bundle_choices (cluster_id, bundle_name, accepted) VALUES (?, 'b', 1)",
+            "INSERT INTO cluster_flags (cluster_id, key, value) VALUES (?, 'k', 'v')",
+            "INSERT INTO release_migration_waitlist (target_cluster_id, provider, project_id, content_type, source_hash, added_at, expires_at) VALUES (?, 1, 'p', 1, 'h', 'a', 'e')",
+        ] {
+            sqlx::query(statement)
+                .bind(source.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        copy_content_state(&pool, source.id, copy.id).await.unwrap();
+
+        for query in [
+            "SELECT COUNT(*) FROM cluster_artifacts WHERE cluster_id = ?",
+            "SELECT COUNT(*) FROM cluster_bundle_choices WHERE cluster_id = ?",
+            "SELECT COUNT(*) FROM cluster_flags WHERE cluster_id = ?",
+            "SELECT COUNT(*) FROM release_migration_waitlist WHERE target_cluster_id = ?",
+        ] {
+            for id in [source.id, copy.id] {
+                let count: i64 = sqlx::query_scalar(query)
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(count, 1, "{query} for {id}");
+            }
+        }
+        let enabled: i64 =
+            sqlx::query_scalar("SELECT enabled FROM cluster_artifacts WHERE cluster_id = ?")
+                .bind(copy.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(enabled, 0);
+    }
+
+    #[tokio::test]
+    async fn a_modded_cluster_takes_bundles_only_once_turned_on() {
+        let pool = pool().await;
+        let seeded = seed(&pool, "1.21.1", "Improved").await;
+        sqlx::query("UPDATE clusters SET kind = 2 WHERE id = ?")
+            .bind(seeded.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let modded = get_by_id(&pool, seeded.id).await.unwrap().unwrap();
+        assert!(modded.is_isolated());
+        assert!(!modded.uses_bundles());
+
+        set_takes_bundles(&pool, seeded.id).await.unwrap();
+
+        let improved = get_by_id(&pool, seeded.id).await.unwrap().unwrap();
+        assert!(improved.is_isolated());
+        assert!(improved.uses_bundles());
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use oneclient_cluster::naming::validate_tag;
 use oneclient_cluster::{Cluster, ClusterUpdate, CreateClusterOptions, ProfileUpdate};
@@ -17,6 +17,7 @@ use oneclient_db::dao::{cluster as cluster_dao, cluster_bundle as bundle_dao};
 use oneclient_events::{GroupedProgressChild, GroupedProgressSession, TaskCategory, TaskPhase};
 
 use crate::LauncherResult;
+use crate::clusters::loader_version_offered;
 use crate::clusters::modpack::{
     ModpackSource, PreparedModpack, create_modpack_instance, install_modpack_instance,
     instance_name, kind_for, prepare_modpack, unique_name,
@@ -61,6 +62,8 @@ const COPY_SKIP_FILES: &[&str] = &["session.lock"];
 
 const DISABLED_SUFFIX: &str = ".disabled";
 
+const MOD_JAR_DEPTH: usize = 4;
+
 #[derive(Debug, Clone, Default)]
 pub struct ExternalImportReport {
     pub cluster_id: i64,
@@ -78,8 +81,10 @@ pub struct ExternalImportReport {
     /// Set when the instance was pinned to the newer Java it ran on before,
     /// so its JVM arguments keep working
     pub java_pinned: Option<u32>,
-    /// Set when that Java could not be set up and the JVM arguments, written
-    /// for it, were left out rather than stop the game from starting
+    /// Set when the instance no longer runs on that Java, either because it
+    /// could not be set up or because "Improve with OneClient" picked
+    /// OneClient's own, and the JVM arguments written for it were left out
+    /// rather than stop the game from starting
     pub jvm_args_dropped_for: Option<u32>,
     pub parts_skipped: Vec<String>,
 }
@@ -92,16 +97,28 @@ enum JavaPlan {
     /// The instance ran on a newer Java than OneClient would pick; its JVM
     /// arguments may hold flags the older one refuses to start with
     Pin(u32),
+    /// Same case as `Pin`, but the user asked for OneClient's own Java, so the
+    /// arguments written for that newer Java go instead
+    DropArgs(u32),
 }
 
 /// Pinning only exists to keep the JVM arguments starting; without any,
 /// OneClient's own pick is the safer one
-fn java_plan(source: Option<u32>, required: Option<u32>, has_jvm_args: bool) -> JavaPlan {
+fn java_plan(
+    source: Option<u32>,
+    required: Option<u32>,
+    has_jvm_args: bool,
+    improve: bool,
+) -> JavaPlan {
     match (source, required) {
         // An older Java than the version requires cannot have run it, so
         // whatever was recorded is not worth reproducing
         (Some(source), Some(required)) if has_jvm_args && source > required => {
-            JavaPlan::Pin(source)
+            if improve {
+                JavaPlan::DropArgs(source)
+            } else {
+                JavaPlan::Pin(source)
+            }
         }
         _ => JavaPlan::Default,
     }
@@ -111,6 +128,10 @@ fn java_plan(source: Option<u32>, required: Option<u32>, has_jvm_args: bool) -> 
 pub struct ImportChoices {
     pub skip: HashSet<String>,
     pub move_files: bool,
+    /// "Improve with OneClient": the instance stays on Automatic Java, which
+    /// ranks OneClient's default vendor first, instead of being pinned to the
+    /// runtime the other launcher used
+    pub improve: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +146,6 @@ pub(super) struct LocalContent {
     content_type: ContentType,
     pub(super) enabled: bool,
     pub(super) hash: String,
-    pub(super) cf_fingerprint: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -271,7 +291,7 @@ pub async fn import_instance(
     match result {
         Ok(mut report) => {
             report.cluster_id = cluster.id;
-            report.mods_left_out = left_out;
+            report.mods_left_out += left_out;
             report.cluster_name = cluster.name.clone();
             report.parts_skipped = instance.skipped_parts.clone();
             tracing::info!(
@@ -339,27 +359,9 @@ async fn usable_loader_version(
     if !instance.loader.is_modded() {
         return None;
     }
-    let offered = {
-        let mut metadata = state.metadata.lock().await;
-        crate::game::get_loader_versions(
-            &mut metadata,
-            &state.services.mc(),
-            &instance.mc_version,
-            instance.loader,
-        )
+    loader_version_offered(state, &instance.mc_version, instance.loader, &pinned)
         .await
-    };
-    match offered {
-        Ok(offered) if !offered.is_empty() && !offered.contains(&pinned) => {
-            tracing::info!(
-                loader = %instance.loader,
-                version = %pinned,
-                "the instance's loader version is not offered, importing it unpinned"
-            );
-            None
-        }
-        _ => Some(pinned),
-    }
+        .then_some(pinned)
 }
 
 async fn create_plain(
@@ -437,6 +439,7 @@ async fn populate(
             )
             .await;
         }
+        report.mods_left_out = drop_skipped_nested_mods(source, &game_dir, &choices.skip).await;
     }
 
     status.stage(match scanned.files.len() {
@@ -448,7 +451,15 @@ async fn populate(
 
     status.stage("Setting up Java");
     let mut settings = instance.settings.clone();
-    let java_path = settle_java(state, cluster.id, &mut settings, &mut report, progress).await;
+    let java_path = settle_java(
+        state,
+        cluster.id,
+        &mut settings,
+        &mut report,
+        progress,
+        choices.improve,
+    )
+    .await;
     apply_settings(state, cluster.id, &settings, java_path).await;
 
     if prepared.is_none()
@@ -547,6 +558,36 @@ async fn drop_pack_files_removed_locally(
     Ok(())
 }
 
+async fn drop_skipped_nested_mods(source: &Path, game_dir: &Path, skip: &HashSet<String>) -> usize {
+    if skip.is_empty() {
+        return 0;
+    }
+    let mods = source.join(ContentType::Mod.folder_name());
+    let mut dropped = 0;
+    for file in list_mod_files(source).await {
+        let Ok(relative) = file.path.strip_prefix(&mods) else {
+            continue;
+        };
+        if relative.components().count() < 2 {
+            continue;
+        }
+        let Ok(hash) = polyio::sha1_file(&file.path).await else {
+            continue;
+        };
+        if !skip.contains(&polyio::normalize_hash(&hash)) {
+            continue;
+        }
+        let copied = game_dir.join(ContentType::Mod.folder_name()).join(relative);
+        match polyio::remove_file(&copied).await {
+            Ok(()) => dropped += 1,
+            Err(err) => {
+                tracing::warn!(path = %copied.display(), error = %err, "could not leave out a mod in a version folder");
+            }
+        }
+    }
+    dropped
+}
+
 async fn drop_skipped_pack_files(
     cluster_id: i64,
     skip: &HashSet<String>,
@@ -581,7 +622,7 @@ pub async fn alternative_version_id(
     };
     let content = state.services.content();
     let provider = content.providers.get(provider)?;
-    let picked = pick_version(provider, project_id, &row, &content).await?;
+    let picked = pick_version(provider, project_id, &row, None, &content).await?;
     Ok(picked.map(|pick| pick.version_id))
 }
 
@@ -668,26 +709,43 @@ async fn settle_java(
     settings: &mut ExternalSettings,
     report: &mut ExternalImportReport,
     progress: Option<&GroupedProgressSession>,
+    improve: bool,
 ) -> Option<String> {
     let has_jvm_args = settings.jvm_args.is_some();
-    let required = if settings.java_major.is_some() && has_jvm_args {
-        crate::clusters::required_java_major(state, cluster_id)
+    let info = if settings.java_major.is_some() && has_jvm_args {
+        crate::clusters::cluster_version_info(state, cluster_id)
             .await
             .inspect_err(
                 |err| tracing::debug!(error = %err, "could not tell which Java the version needs"),
             )
             .ok()
-            .flatten()
     } else {
         None
     };
+    let required = info
+        .as_ref()
+        .and_then(|info| info.java_version.as_ref())
+        .map(|java| java.major_version);
 
-    let JavaPlan::Pin(major) = java_plan(settings.java_major, required, has_jvm_args) else {
-        return None;
+    let major = match java_plan(settings.java_major, required, has_jvm_args, improve) {
+        JavaPlan::Default => return None,
+        JavaPlan::DropArgs(major) => {
+            settings.jvm_args = None;
+            report.jvm_args_dropped_for = Some(major);
+            return None;
+        }
+        JavaPlan::Pin(major) => major,
     };
+    let native_ok = info
+        .as_ref()
+        .is_some_and(crate::game::natives::native_java_ok);
 
     // Same flags a launch uses: look on the system first, ask before downloading
-    match state.java.prepare(major, true, false, progress).await {
+    match state
+        .java
+        .prepare(major, native_ok, true, false, progress)
+        .await
+    {
         Ok(runtime) => {
             tracing::info!(
                 cluster_id,
@@ -779,14 +837,10 @@ fn is_archive(content_type: ContentType, name: &str) -> bool {
 /// Never fails: a file that cannot be read is listed in `unreadable` so one
 /// bad jar does not stop the rest of the instance from coming over
 async fn scan_content(game_dir: &Path) -> ScannedContent {
-    scan_folders(game_dir, CONTENT_FOLDERS, false).await
+    scan_folders(game_dir, CONTENT_FOLDERS).await
 }
 
-pub(super) async fn scan_folders(
-    game_dir: &Path,
-    folders: &[ContentType],
-    fingerprint: bool,
-) -> ScannedContent {
+pub(super) async fn scan_folders(game_dir: &Path, folders: &[ContentType]) -> ScannedContent {
     let mut scanned = ScannedContent::default();
 
     for content_type in folders.iter().copied() {
@@ -840,14 +894,13 @@ pub(super) async fn scan_folders(
             };
 
             if metadata.is_file() && is_archive(content_type, &name) {
-                match hash_file(&path, fingerprint).await {
-                    Ok((hash, cf_fingerprint)) => {
+                match hash_file(&path, false).await {
+                    Ok((hash, _)) => {
                         let hash = polyio::normalize_hash(&hash);
                         scanned.present.insert(hash.clone());
                         scanned.files.push(LocalContent {
                             enabled: !name.to_ascii_lowercase().ends_with(DISABLED_SUFFIX),
                             hash,
-                            cf_fingerprint,
                             import_path: path.clone(),
                             path,
                             content_type,
@@ -869,6 +922,119 @@ pub(super) async fn scan_folders(
     scanned
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ModJar {
+    pub(super) path: PathBuf,
+    pub(super) name: String,
+    pub(super) enabled: bool,
+    pub(super) hash: String,
+    pub(super) cf_fingerprint: Option<u32>,
+}
+
+pub(super) struct ModFile {
+    path: PathBuf,
+    name: String,
+    enabled: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+pub(super) async fn list_mod_files(game_dir: &Path) -> Vec<ModFile> {
+    let root = game_dir.join(ContentType::Mod.folder_name());
+    let mut pending = vec![(root.clone(), 0usize)];
+    let mut files = Vec::new();
+
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(mut entries) = polyio::read_dir(&dir).await else {
+            tracing::debug!(folder = %dir.display(), "could not list a mods folder");
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if MODS_SKIP
+                .iter()
+                .any(|skip| skip.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(metadata) = tokio::fs::metadata(&path).await else {
+                continue;
+            };
+            if metadata.is_dir() {
+                if depth < MOD_JAR_DEPTH {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            let wanted = if depth == 0 {
+                is_archive(ContentType::Mod, &name)
+            } else {
+                strip_disabled(&name).to_ascii_lowercase().ends_with(".jar")
+            };
+            if !metadata.is_file() || !wanted {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push(ModFile {
+                enabled: strip_disabled(&name) == name,
+                name: strip_disabled(&relative).to_string(),
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                path,
+            });
+        }
+    }
+    files
+}
+
+pub(super) async fn scan_mod_jars(game_dir: &Path) -> Vec<ModJar> {
+    hash_mod_files(list_mod_files(game_dir).await).await
+}
+
+pub(super) fn mod_files_stamp(files: &[ModFile]) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut listed: Vec<(&str, bool, u64, Option<SystemTime>)> = files
+        .iter()
+        .map(|file| (file.name.as_str(), file.enabled, file.len, file.modified))
+        .collect();
+    listed.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    listed.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(super) async fn hash_mod_files(files: Vec<ModFile>) -> Vec<ModJar> {
+    let mut seen = HashSet::new();
+    let mut jars = Vec::new();
+    for file in files {
+        match hash_file(&file.path, true).await {
+            Ok((hash, cf_fingerprint)) => {
+                let hash = polyio::normalize_hash(&hash);
+                if !seen.insert(hash.clone()) {
+                    continue;
+                }
+                jars.push(ModJar {
+                    path: file.path,
+                    name: file.name,
+                    enabled: file.enabled,
+                    hash,
+                    cf_fingerprint,
+                });
+            }
+            Err(err) => {
+                tracing::debug!(path = %file.path.display(), error = %err, "could not hash a mod");
+            }
+        }
+    }
+    jars
+}
+
 /// Gives every disabled file a copy under its real name for the store; one
 /// that cannot be copied is moved to `unreadable` rather than imported under
 /// the wrong name
@@ -879,11 +1045,18 @@ async fn hash_file(
     if !fingerprint {
         return Ok((polyio::sha1_file(path).await?, None));
     }
-    let bytes = tokio::fs::read(path).await?;
-    Ok((
-        polyio::sha1_bytes(&bytes),
-        Some(curseforge_fingerprint(&bytes)),
-    ))
+    let owned = path.to_path_buf();
+    let hashed = tokio::task::spawn_blocking(move || {
+        std::fs::read(owned).map(|bytes| {
+            (
+                polyio::sha1_bytes(&bytes),
+                Some(curseforge_fingerprint(&bytes)),
+            )
+        })
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    Ok(hashed)
 }
 
 async fn stage_disabled(scanned: &mut ScannedContent, staging: &Path) {
@@ -1069,6 +1242,106 @@ mod tests {
         polyio::write(&path, path.to_string_lossy().as_bytes())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mods_screened_as_left_out_are_skipped_at_the_top_and_in_version_folders() {
+        let tmp = polyio::tempdir().await.unwrap();
+        let source = tmp.dir_path().join("source");
+        let dest = tmp.dir_path().join("dest");
+        let files = [
+            "mods/1.20.1/bad.jar",
+            "mods/1.20.1/good.jar",
+            "mods/bad-top.jar",
+            "mods/good-top.jar",
+        ];
+        for file in files {
+            touch(source.join(file)).await;
+            touch(dest.join(file)).await;
+        }
+        let skip: HashSet<String> = scan_mod_jars(&source)
+            .await
+            .into_iter()
+            .filter(|jar| jar.path.to_string_lossy().contains("bad"))
+            .map(|jar| jar.hash)
+            .collect();
+        assert_eq!(skip.len(), 2);
+
+        let mut scanned = scan_content(&source).await;
+        scanned.files.retain(|file| !skip.contains(&file.hash));
+        let dropped = drop_skipped_nested_mods(&source, &dest, &skip).await;
+
+        let kept: Vec<String> = scanned
+            .files
+            .iter()
+            .map(|file| {
+                file.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(kept, ["good-top.jar"]);
+        assert_eq!(dropped, 1);
+        assert!(!dest.join("mods/1.20.1/bad.jar").exists());
+        assert!(dest.join("mods/1.20.1/good.jar").exists());
+    }
+
+    #[tokio::test]
+    async fn mod_jars_are_found_in_version_folders_and_named_by_their_path() {
+        let tmp = polyio::tempdir().await.unwrap();
+        let root = tmp.dir_path();
+        for file in [
+            "mods/sodium.jar",
+            "mods/legacy.zip",
+            "mods/old.jar.disabled",
+            "mods/1.20.1/nested.jar",
+            "mods/1.20.1/bundle.zip",
+            "mods/.index/sodium.jar",
+            "mods/.connector/remapped.jar",
+            "mods/a/b/c/d/deep.jar",
+            "mods/a/b/c/d/e/too-deep.jar",
+            "config/elsewhere.jar",
+        ] {
+            touch(root.join(file)).await;
+        }
+
+        let mut found: Vec<(String, bool)> = scan_mod_jars(root)
+            .await
+            .into_iter()
+            .map(|jar| (jar.name, jar.enabled))
+            .collect();
+        found.sort();
+
+        assert_eq!(
+            found,
+            [
+                ("1.20.1/nested.jar".to_string(), true),
+                ("a/b/c/d/deep.jar".to_string(), true),
+                ("legacy.zip".to_string(), true),
+                ("old.jar".to_string(), false),
+                ("sodium.jar".to_string(), true),
+            ]
+        );
+        assert!(scan_mod_jars(&root.join("missing")).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_mods_stamp_changes_only_when_the_mods_do() {
+        let tmp = polyio::tempdir().await.unwrap();
+        let root = tmp.dir_path();
+        touch(root.join("mods/a.jar")).await;
+        touch(root.join("config/settings.json")).await;
+
+        let first = mod_files_stamp(&list_mod_files(root).await);
+        assert_eq!(mod_files_stamp(&list_mod_files(root).await), first);
+
+        touch(root.join("config/other.json")).await;
+        assert_eq!(mod_files_stamp(&list_mod_files(root).await), first);
+
+        touch(root.join("mods/1.20.1/b.jar")).await;
+        assert_ne!(mod_files_stamp(&list_mod_files(root).await), first);
     }
 
     #[tokio::test]
@@ -1258,13 +1531,20 @@ mod tests {
 
     #[test]
     fn only_a_newer_recorded_java_is_pinned() {
-        assert_eq!(java_plan(Some(21), Some(17), true), JavaPlan::Pin(21));
-        assert_eq!(java_plan(Some(17), Some(17), true), JavaPlan::Default);
-        assert_eq!(java_plan(Some(8), Some(17), true), JavaPlan::Default);
-        assert_eq!(java_plan(None, Some(17), true), JavaPlan::Default);
-        assert_eq!(java_plan(Some(21), None, true), JavaPlan::Default);
+        assert_eq!(java_plan(Some(21), Some(17), true, false), JavaPlan::Pin(21));
+        assert_eq!(java_plan(Some(17), Some(17), true, false), JavaPlan::Default);
+        assert_eq!(java_plan(Some(8), Some(17), true, false), JavaPlan::Default);
+        assert_eq!(java_plan(None, Some(17), true, false), JavaPlan::Default);
+        assert_eq!(java_plan(Some(21), None, true, false), JavaPlan::Default);
         // Nothing to protect: a Forge 1.16.5 instance stays on Java 8
-        assert_eq!(java_plan(Some(21), Some(8), false), JavaPlan::Default);
+        assert_eq!(java_plan(Some(21), Some(8), false, false), JavaPlan::Default);
+    }
+
+    #[test]
+    fn improve_drops_the_arguments_a_pin_would_have_kept() {
+        assert_eq!(java_plan(Some(17), Some(8), true, true), JavaPlan::DropArgs(17));
+        assert_eq!(java_plan(Some(17), Some(17), true, true), JavaPlan::Default);
+        assert_eq!(java_plan(Some(17), Some(8), false, true), JavaPlan::Default);
     }
 
     #[test]

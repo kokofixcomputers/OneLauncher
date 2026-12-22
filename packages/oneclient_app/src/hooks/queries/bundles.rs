@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use freya::query::{Query, QueryCapability, UseQuery, use_query};
@@ -160,9 +160,9 @@ impl QueryCapability for ModpackSourcesQuery {
         let _ = keys;
         let state = crate::launcher::state()?;
         let cluster_id = self.cluster_id;
-        off_ui(async move {
-            oneclient_core::clusters::modpack_file_sources(&state, cluster_id).await
-        })
+        off_ui(
+            async move { oneclient_core::clusters::modpack_file_sources(&state, cluster_id).await },
+        )
         .await
     }
 }
@@ -299,4 +299,39 @@ pub fn use_available_bundles(
 
 pub fn available_bundles(query: &UseQuery<AvailableBundlesQuery>) -> Option<Arc<[BundleArchive]>> {
     super::state::settled_or_loading(query)
+}
+
+pub use oneclient_core::clusters::{UNCREATED_CLUSTER, bundle_plan, bundle_taken, pkg_key};
+
+pub fn shared_mod_keys(
+    cluster_id: i64,
+    archives: &[BundleArchive],
+    edited: &str,
+    package_id: &str,
+    selected: &HashSet<String>,
+) -> Vec<String> {
+    archives
+        .iter()
+        .filter(|archive| {
+            archive.manifest.name == edited || bundle_taken(cluster_id, archive, selected)
+        })
+        .filter(|archive| {
+            archive
+                .manifest
+                .files
+                .iter()
+                .any(|file| !file.hidden && file.kind.package_id() == package_id)
+        })
+        .map(|archive| pkg_key(cluster_id, &archive.manifest.name, package_id))
+        .collect()
+}
+
+pub fn toggle_keys(selected: &mut HashSet<String>, keys: &[String]) {
+    if keys.iter().any(|key| selected.contains(key)) {
+        for key in keys {
+            selected.remove(key);
+        }
+    } else {
+        selected.extend(keys.iter().cloned());
+    }
 }

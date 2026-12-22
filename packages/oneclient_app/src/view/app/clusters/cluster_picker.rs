@@ -11,7 +11,7 @@ use crate::components::{
 };
 use crate::hooks::{settled_or_loading, use_clusters};
 use crate::i18n::t;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 use crate::utils::{ReleaseLine, sort_clusters_for_home, split_clusters};
 
@@ -31,6 +31,7 @@ pub struct ClusterPickerButton {
     pub only: Option<Vec<i64>>,
     pub width: Size,
     pub height: f32,
+    pub disabled: bool,
     pub on_pick: EventHandler<Cluster>,
 }
 
@@ -41,6 +42,7 @@ impl Component for ClusterPickerButton {
         let a11y_id = use_a11y();
         let focus = use_focus(a11y_id);
         let on_pick = self.on_pick.clone();
+        let disabled = self.disabled;
 
         rect()
             .width(self.width.clone())
@@ -53,7 +55,7 @@ impl Component for ClusterPickerButton {
                     .height(Size::px(self.height))
                     .spacing(8.)
                     .padding(Gaps::new_symmetric(0., 10.))
-                    .corner_radius(CornerRadius::new_all(6.))
+                    .corner_radius(rounded(6.))
                     .background(if *hovered.read() {
                         colors::ghost_overlay_hover()
                     } else {
@@ -62,17 +64,24 @@ impl Component for ClusterPickerButton {
                     .maybe(focus().is_focused(), |el| {
                         el.border(border_all_color(1., colors::brand()))
                     })
-                    .cursor(CursorIcon::Pointer)
+                    .cursor(if disabled {
+                        CursorIcon::NotAllowed
+                    } else {
+                        CursorIcon::Pointer
+                    })
                     .a11y_id(a11y_id)
-                    .a11y_focusable(true)
+                    .a11y_focusable(!disabled)
                     .a11y_role(AccessibilityRole::Button)
-                    .on_pointer_enter(move |_| hovered.set(true))
-                    .on_pointer_leave(move |_| hovered.set(false))
-                    .on_press(move |_| open.set(true))
+                    .maybe(disabled, |el| el.opacity(colors::disabled_opacity()))
+                    .maybe(!disabled, |el| {
+                        el.on_pointer_enter(move |_| hovered.set(true))
+                            .on_pointer_leave(move |_| hovered.set(false))
+                            .on_press(move |_| open.set(true))
+                    })
                     .child(
                         label()
                             .text(self.label.clone())
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .width(Size::flex(1.))
                             .max_lines(1)
                             .text_overflow(TextOverflow::Ellipsis)
@@ -101,11 +110,11 @@ impl Component for ClusterPickerButton {
 }
 
 #[derive(PartialEq)]
-struct ClusterPickerModal {
-    selected: Option<i64>,
-    only: Option<Vec<i64>>,
-    on_pick: EventHandler<Cluster>,
-    on_close: EventHandler<()>,
+pub struct ClusterPickerModal {
+    pub selected: Option<i64>,
+    pub only: Option<Vec<i64>>,
+    pub on_pick: EventHandler<Cluster>,
+    pub on_close: EventHandler<()>,
 }
 
 impl Component for ClusterPickerModal {
@@ -186,7 +195,7 @@ impl Component for ClusterPickerModal {
         } else if sections.is_empty() {
             label()
                 .text(t("oneclient.clusters.picker.empty"))
-                .font_size(13.)
+                .font_size(text_size(13.))
                 .color(colors::fg_secondary())
                 .into_element()
         } else {
@@ -267,7 +276,7 @@ impl Component for ClusterPickerModal {
                             .max_height(Size::window_percent(85.))
                             .padding(Gaps::new(8., DIALOG_PADDING_X, 22., DIALOG_PADDING_X))
                             .spacing(14.)
-                            .corner_radius(CornerRadius::new_all(16.))
+                            .corner_radius(rounded(16.))
                             .background(colors::page())
                             .border(border_all_color(1., colors::component_border()))
                             .on_press(|e: Event<PressEventData>| e.stop_propagation())

@@ -11,11 +11,14 @@ use oneclient_events::Level;
 
 use crate::{
     components::{Button, ButtonSize, Icon, IconType, TooltipPlacement, progress_track},
-    hooks::{use_dispatch, use_link_confirm, use_notifications_snapshot},
+    hooks::{
+        use_chat_allowed, use_dispatch, use_link_confirm, use_notifications_snapshot,
+        use_social_open,
+    },
     i18n::t,
     motion::use_animations_enabled,
     notifications::{InboxEntry, NotificationActionKind},
-    theme::colors,
+    theme::{colors, rounded, text_size},
     ui::divider,
 };
 
@@ -25,6 +28,9 @@ const TTL_MS: f32 = crate::notifications::MESSAGE_TOAST_TTL.as_millis() as f32;
 const TTL_STEP: std::time::Duration = std::time::Duration::from_millis(100);
 /// Below the navbar a smaller offset let the startup progress toast cover the nav links
 const TOP_PX: f32 = crate::theme::NAVBAR_HEIGHT_PX + 12.;
+const RIGHT_PX: f32 = 24.;
+const DOCKED_GAP_PX: f32 = 12.;
+const LAYER_LEVEL: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Variant {
@@ -64,6 +70,8 @@ impl Component for Toasts {
         let snapshot = use_notifications_snapshot();
         // While any toast is hovered every toast's timer pauses
         let hovering = use_state(|| 0usize);
+        let social_open = use_social_open();
+        let chat_allowed = use_chat_allowed();
 
         let entries: Vec<InboxEntry> = snapshot
             .active_toast_entry_ids
@@ -75,11 +83,16 @@ impl Component for Toasts {
             return rect().into_element();
         }
 
+        let right = if social_open && chat_allowed {
+            crate::view::chat::DOCKED_INSET_PX + DOCKED_GAP_PX
+        } else {
+            RIGHT_PX
+        };
         let mut stack = rect()
             .vertical()
             .spacing(12.)
-            .position(Position::new_global().top(TOP_PX).right(24.))
-            .layer(Layer::OverlayLevel(3));
+            .position(Position::new_global().top(TOP_PX).right(right))
+            .layer(Layer::OverlayLevel(LAYER_LEVEL));
 
         for entry in entries {
             let id = entry.id;
@@ -105,7 +118,7 @@ struct ToastCard {
 }
 
 impl KeyExt for ToastCard {
-    fn write_key(&mut self) -> &mut DiffKey {
+    fn key_mut(&mut self) -> &mut DiffKey {
         &mut self.key
     }
 }
@@ -155,10 +168,10 @@ impl Component for ToastCard {
                 return;
             }
             let handle = spawn(async move {
-                let platform = Platform::get();
+                let window = Platform::get().current_window();
                 loop {
                     wall_pct.set(remaining_pct(*from_pct.peek(), *run_start.peek()));
-                    platform.send(UserEvent::RequestRedraw);
+                    window.request_redraw();
                     tokio::time::sleep(TTL_STEP).await;
                 }
             });
@@ -256,7 +269,7 @@ fn toast_shell(entry: &InboxEntry) -> Rect {
     rect()
         .width(Size::px(TOAST_W))
         .background(colors::component_bg())
-        .corner_radius(CornerRadius::new_all(12.))
+        .corner_radius(rounded(12.))
         .overflow(Overflow::Clip)
         .border(
             Border::new()
@@ -271,7 +284,7 @@ fn icon_badge(entry: &InboxEntry) -> impl IntoElement {
     rect()
         .width(Size::px(32.))
         .height(Size::px(32.))
-        .corner_radius(CornerRadius::new_all(6.))
+        .corner_radius(rounded(6.))
         .center()
         .child(Icon::new(entry.icon.unwrap_or(icon)).size(24.).color(color))
 }
@@ -291,14 +304,14 @@ fn header(entry: &InboxEntry) -> impl IntoElement {
         .child(
             label()
                 .text(entry.title.clone())
-                .font_size(16.)
+                .font_size(text_size(16.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .color(title_color),
         )
         .child(
             label()
                 .text(entry.body.clone())
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .color(body_color),
         )
 }
@@ -316,7 +329,7 @@ fn ttl_bar(entry: &InboxEntry, pct: f32) -> impl IntoElement {
             rect()
                 .width(Size::percent(pct.clamp(0.0, 100.0)))
                 .height(Size::px(4.))
-                .corner_radius(CornerRadius::new_all(60.))
+                .corner_radius(rounded(60.))
                 .background(color),
         )
 }
@@ -404,6 +417,7 @@ fn action_row(
     let review_kind = action.map(|a| a.kind);
     let review_icon = match review_kind {
         Some(NotificationActionKind::OpenUrl(_)) => IconType::LinkExternal01,
+        Some(NotificationActionKind::OpenChat(_)) => IconType::MessageTextSquare01,
         _ => IconType::Eye,
     };
 
@@ -460,14 +474,14 @@ fn progress_card(entry: &InboxEntry) -> Rect {
                     .child(
                         label()
                             .text(entry.title.clone())
-                            .font_size(14.)
+                            .font_size(text_size(14.))
                             .font_weight(FontWeight::SEMI_BOLD)
                             .color(colors::fg_primary()),
                     )
                     .child(
                         label()
                             .text(entry.body.clone())
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .color(colors::fg_secondary()),
                     )
                     .child(

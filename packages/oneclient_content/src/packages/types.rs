@@ -19,6 +19,34 @@ pub struct SearchFilters {
     pub loaders: Option<Vec<GameLoader>>,
     pub categories: Option<Vec<String>>,
     pub sort: Option<SearchSort>,
+    pub side: Option<SearchSide>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SearchSide {
+    Client,
+    Server,
+    Both,
+}
+
+impl SearchSide {
+    pub fn modrinth_facets(self) -> Vec<Vec<String>> {
+        let groups: &[&[&str]] = match self {
+            Self::Client => &[
+                &["client_side:required"],
+                &["server_side:optional", "server_side:unsupported"],
+            ],
+            Self::Server => &[
+                &["server_side:required"],
+                &["client_side:optional", "client_side:unsupported"],
+            ],
+            Self::Both => &[&["client_side:required"], &["server_side:required"]],
+        };
+        groups
+            .iter()
+            .map(|group| group.iter().map(|f| (*f).to_string()).collect())
+            .collect()
+    }
 }
 
 impl SearchFilters {
@@ -113,6 +141,8 @@ pub struct ProjectMember {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalleryImage {
     pub url: String,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
     pub title: Option<String>,
     #[serde(default)]
     pub featured: bool,
@@ -195,6 +225,8 @@ pub struct VersionSummary {
     pub file_size: u64,
     #[serde(default)]
     pub dependencies: Vec<VersionDependency>,
+    #[serde(default)]
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -337,6 +369,8 @@ pub struct LinkedArtifactInfo {
     pub provider: Option<ProviderId>,
     /// Provider publish time RFC 3339
     pub published_at: Option<String>,
+    /// When the file was added to the cluster RFC 3339
+    pub added_at: Option<String>,
     /// Drives the new/updated badge in the package manager
     pub seen_status: SeenStatus,
 }
@@ -363,6 +397,27 @@ mod tests {
         assert_eq!(
             version_web_url(ProviderId::CurseForge, "238222", "5101366", None),
             None
+        );
+    }
+
+    #[test]
+    fn client_side_filter_excludes_mods_that_need_the_server() {
+        assert_eq!(
+            SearchSide::Client.modrinth_facets(),
+            vec![
+                vec!["client_side:required".to_string()],
+                vec![
+                    "server_side:optional".to_string(),
+                    "server_side:unsupported".to_string()
+                ],
+            ]
+        );
+        assert_eq!(
+            SearchSide::Both.modrinth_facets(),
+            vec![
+                vec!["client_side:required".to_string()],
+                vec!["server_side:required".to_string()],
+            ]
         );
     }
 }

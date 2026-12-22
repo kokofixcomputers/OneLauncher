@@ -10,7 +10,7 @@ use oneclient_common::paths;
 
 use crate::LauncherState;
 use crate::settings::data_dir;
-use crate::settings::store::save_settings;
+use crate::settings::store::save_current_settings;
 use crate::storage::{dir_size, format_bytes};
 
 pub const IN_PROGRESS_MARKER: &str = ".oneclient_migrating";
@@ -272,8 +272,7 @@ pub async fn discard_leftovers(state: &LauncherState) -> Result<u64, String> {
         settings.previous_data_dir = None;
     }
 
-    let snapshot = state.settings.read().clone();
-    save_settings(&snapshot)
+    save_current_settings(&state.settings)
         .await
         .map_err(|err| format!("Couldn't save your settings: {err}"))?;
 
@@ -419,6 +418,13 @@ fn busy_reason(state: &LauncherState) -> Option<String> {
         return Some("Wait for the sync from the shared folder to finish first.".to_string());
     }
 
+    if crate::busy::any_cluster_writing()
+        || !crate::busy::modpack_job_idle()
+        || crate::busy::import_running()
+    {
+        return Some("Wait for the running install or import to finish first.".to_string());
+    }
+
     let active = state.games.active_ids().len();
     if active == 0 {
         return None;
@@ -457,6 +463,8 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
             paths::damaged_settings_file(),
             paths::auth_file(),
             paths::logs_dir(),
+            paths::ipc_socket(),
+            paths::ipc_lock(),
         ]
         .into_iter()
         .flatten()
@@ -469,10 +477,15 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
 
 async fn drop_materialized_content(state: &LauncherState) {
     let mut dirs = Vec::new();
+    let mut shared_dirs: Vec<_> = paths::shared_minecraft_dir().into_iter().collect();
 
-    if let Ok(shared) = paths::shared_minecraft_dir() {
-        dirs.push((shared.clone(), manifest::MANIFEST_NAME));
-        dirs.push((shared, manifest::GLOBAL_MANIFEST_NAME));
+    match state.clusters.list_shared_groups().await {
+        Ok(groups) => shared_dirs.extend(
+            groups
+                .iter()
+                .filter_map(|group| paths::shared_group_dir(Some(group)).ok()),
+        ),
+        Err(err) => tracing::warn!(%err, "could not list the custom shared folders"),
     }
 
     match state.clusters.list().await {
@@ -485,6 +498,10 @@ async fn drop_materialized_content(state: &LauncherState) {
                 if cluster.uses_dedicated_dir()
                     && let Ok(dir) = cluster.game_dir()
                 {
+                    {
+                        let _manifest = manifest::lock().await;
+                        crate::game::unlink_shared_packs(&dir).await;
+                    }
                     dirs.push((dir, manifest::MANIFEST_NAME));
                 }
             }
@@ -492,6 +509,11 @@ async fn drop_materialized_content(state: &LauncherState) {
         Err(err) => {
             tracing::warn!(%err, "could not list clusters; only clearing the shared folder")
         }
+    }
+
+    for shared in &shared_dirs {
+        dirs.push((shared.clone(), manifest::MANIFEST_NAME));
+        dirs.push((shared.clone(), manifest::GLOBAL_MANIFEST_NAME));
     }
 
     for (dir, manifest_name) in dirs {
@@ -511,8 +533,8 @@ async fn drop_materialized_content(state: &LauncherState) {
         manifest::clear(&dir, manifest_name).await;
     }
 
-    if let Ok(shared) = paths::shared_minecraft_dir() {
-        crate::game::unlink_cluster_logs(&shared).await;
+    for shared in &shared_dirs {
+        crate::game::unlink_cluster_logs(shared).await;
     }
 }
 
@@ -774,9 +796,7 @@ async fn commit(state: &LauncherState, from: &Path, to: &Path) -> Result<(), Str
         settings.previous_data_dir = Some(from.to_path_buf());
     }
 
-    let snapshot = state.settings.read().clone();
-
-    save_settings(&snapshot)
+    save_current_settings(&state.settings)
         .await
         .map_err(|err| format!("Everything was copied but your settings could not be saved: {err}"))
 }
@@ -837,6 +857,40 @@ async fn remove_children_except(dir: &Path, keep: &[OsString]) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_shared_folder_nobody_uses_forgets_its_links_too() {
+        let state = crate::dev::ephemeral_state().await.unwrap();
+        let group = state.clusters.create_shared_group("Emptied").await.unwrap();
+        let dir = paths::shared_group_dir(Some(&group)).unwrap();
+        let pack = dir.join("resourcepacks").join("pack.zip");
+        polyio::create_dir_all(pack.parent().unwrap())
+            .await
+            .unwrap();
+        polyio::write(&pack, b"pack".as_slice()).await.unwrap();
+        manifest::save(
+            &dir,
+            manifest::GLOBAL_MANIFEST_NAME,
+            &manifest::MaterializedManifest::new(
+                1,
+                vec![manifest::ManifestEntry {
+                    path: "resourcepacks/pack.zip".to_string(),
+                    hash: "abc".to_string(),
+                    stamp: None,
+                }],
+            ),
+        )
+        .await;
+
+        drop_materialized_content(&state).await;
+
+        assert!(!pack.exists());
+        assert!(
+            manifest::load(&dir, manifest::GLOBAL_MANIFEST_NAME)
+                .await
+                .is_none()
+        );
+    }
 
     #[test]
     fn the_write_ahead_sidecars_are_never_copied_by_hand() {

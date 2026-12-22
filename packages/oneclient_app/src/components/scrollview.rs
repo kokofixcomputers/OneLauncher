@@ -2,10 +2,12 @@
 use freya::prelude::*;
 use freya::torin::geometry::Point2D;
 
-use crate::theme::colors;
+use super::home_stack::{EDGE_SETTLE, WheelEdgeChain};
+use crate::theme::{colors, rounded};
 
 const LAZY_OVERSCAN: i64 = 3;
 const SCROLLBAR_GUTTER: f32 = 14.;
+const BOTTOM_SLOP: f32 = 2.;
 
 pub(crate) fn normalize_wheel_delta(delta: f64, scale_factor: f64) -> f32 {
     if delta == 0.0 {
@@ -59,6 +61,10 @@ pub(crate) fn corrected_scroll(inner: f32, viewport: f32, pos: f32) -> f32 {
     pos
 }
 
+pub(crate) fn scrolled_to_bottom(inner: f32, viewport: f32, target: f32) -> bool {
+    -target >= inner - viewport - BOTTOM_SLOP
+}
+
 pub(crate) fn scrollbar_pos_and_size(inner: f32, viewport: f32, scroll: f32) -> (f32, f32) {
     if viewport >= inner {
         return (0.0, inner);
@@ -78,8 +84,9 @@ pub struct ScrollAreaCtx {
     pub corrected_y: f32,
     pub viewport_w: f32,
     pub viewport_h: f32,
-    pub viewport_top: f32,
-    pub viewport_left: f32,
+    pub at_bottom: bool,
+    pub viewport_top: State<f32>,
+    pub viewport_left: State<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -109,9 +116,11 @@ pub struct ScrollArea {
     horizontal: bool,
     content_width: f32,
     stick_bottom: bool,
+    anchor_key: Option<i64>,
     reset_key: Option<u64>,
     controller: Option<ScrollController>,
     on_user_scroll: Option<EventHandler<()>>,
+    on_overscroll_bottom: Option<EventHandler<()>>,
     on_ctx: Option<EventHandler<ScrollAreaCtx>>,
     children: Vec<Element>,
     builder: Option<Box<dyn Fn(ScrollAreaCtx) -> Element>>,
@@ -136,9 +145,11 @@ impl ScrollArea {
             horizontal: false,
             content_width: 0.,
             stick_bottom: false,
+            anchor_key: None,
             reset_key: None,
             controller: None,
             on_user_scroll: None,
+            on_overscroll_bottom: None,
             on_ctx: None,
             children: Vec::new(),
             builder: None,
@@ -201,8 +212,19 @@ impl ScrollArea {
         self
     }
 
+    pub fn anchor_bottom(mut self, key: Option<i64>) -> Self {
+        self.anchor_key = key;
+        self
+    }
+
     pub fn on_user_scroll(mut self, handler: impl FnMut(()) + 'static) -> Self {
         self.on_user_scroll = Some(EventHandler::new(handler));
+        self
+    }
+
+    /// Wheel scrolled down while already at the bottom
+    pub fn on_overscroll_bottom(mut self, handler: impl FnMut(()) + 'static) -> Self {
+        self.on_overscroll_bottom = Some(EventHandler::new(handler));
         self
     }
 
@@ -450,36 +472,47 @@ impl ScrollArea {
         let show_scrollbar = self.show_scrollbar;
         let scrollbar_gutter = self.scrollbar_gutter;
         let stick_bottom = self.stick_bottom;
+        let anchor_key = self.anchor_key;
         let on_user_scroll = self.on_user_scroll.clone();
+        let on_overscroll_bottom = self.on_overscroll_bottom.clone();
 
         let internal = use_scroll_controller(ScrollConfig::default);
         let mut controller = self.controller.unwrap_or(internal);
 
-        let scale_factor = Platform::get().scale_factor;
+        let scale_factor = Platform::get().current_window().scale_factor;
+        let edge_chain = use_hook(try_consume_context::<WheelEdgeChain>);
 
         let mut viewport_h = use_state(|| 0f32);
         let mut viewport_w = use_state(|| 0f32);
         let mut viewport_top = use_state(|| 0f32);
         let mut viewport_left = use_state(|| 0f32);
         let mut content_h = use_state(|| 0f32);
+        let mut anchored = use_state(|| anchor_key);
         let mut drag_start = use_state::<Option<(f32, i32)>>(|| None);
         let mut drag_start_x = use_state::<Option<(f32, f32)>>(|| None);
         let mut shift_held = use_state(|| false);
 
         let reset_key = self.reset_key;
         let mut last_reset = use_state(|| reset_key);
+        let mut reset_fired = false;
         if reset_key.is_some() && *last_reset.peek() != reset_key {
             last_reset.set(reset_key);
             controller.stop();
             controller.scroll_to_x(0);
             controller.scroll_to_y(0);
+            reset_fired = true;
         }
+
+        let mut was_sticking = use_state(|| stick_bottom);
+        if stick_bottom && !*was_sticking.peek() && !reset_fired {
+            let target = -((*content_h.peek() - *viewport_h.peek()).max(0.));
+            controller.scroll_to_y(target as i32);
+        }
+        was_sticking.set_if_modified(stick_bottom);
 
         let (scrolled_x, scrolled_y) = controller.into();
         let vp_h = *viewport_h.read();
         let vp_w = *viewport_w.read();
-        let vp_top = *viewport_top.read();
-        let vp_left = *viewport_left.read();
         let ct_h = *content_h.read();
 
         let target_y = corrected_scroll(ct_h, vp_h, scrolled_y as f32);
@@ -500,7 +533,7 @@ impl ScrollArea {
         let show_v = show_scrollbar && vp_h > 0. && vp_h < ct_h;
 
         let (scrollbar_x, scrollbar_width) = scrollbar_pos_and_size(content_w, vp_w, corrected_x);
-        let show_h = horizontal && vp_w > 0. && vp_w < content_w;
+        let show_h = show_scrollbar && horizontal && vp_w > 0. && vp_w < content_w;
 
         let pressing_v = use_memo(move || drag_start.read().is_some());
         let pressing_h = use_memo(move || drag_start_x.read().is_some());
@@ -526,8 +559,9 @@ impl ScrollArea {
             corrected_y,
             viewport_w: (vp_w - gutter).max(0.),
             viewport_h: vp_h,
-            viewport_top: vp_top,
-            viewport_left: vp_left,
+            at_bottom: scrolled_to_bottom(ct_h, vp_h, target_y),
+            viewport_top,
+            viewport_left,
         };
 
         if let Some(cb) = &self.on_ctx {
@@ -588,6 +622,36 @@ impl ScrollArea {
                 return;
             }
 
+            // Inside the home stack: while the stack itself is moving, it owns the wheel
+            if edge_chain.is_some_and(|chain| *chain.pass_all.peek() || chain.coasting()) {
+                return;
+            }
+
+            // Pinned against an edge: let the wheel bubble so the outer stack can use it,
+            // unless it is still the stream that was scrolling this area
+            if let Some(mut chain) = edge_chain
+                && do_v
+                && !do_h
+            {
+                let (_, cur_y) = controller.into();
+                let current = corrected_scroll(ct_h, vp_h, cur_y as f32);
+                if scroll_pos_from_wheel(v_delta, ct_h, vp_h, current) == current as i32 {
+                    let settled = chain
+                        .inner_wheel_at
+                        .peek()
+                        .is_none_or(|at| at.elapsed() >= EDGE_SETTLE);
+                    if settled {
+                        return;
+                    }
+                    chain.inner_wheel_at.set(Some(std::time::Instant::now()));
+                    e.stop_propagation();
+                    return;
+                }
+            }
+            if let Some(mut chain) = edge_chain {
+                chain.inner_wheel_at.set(Some(std::time::Instant::now()));
+            }
+
             e.stop_propagation();
 
             if let Some(cb) = &us_wheel {
@@ -611,6 +675,13 @@ impl ScrollArea {
                 let (_, cur_y) = controller.into();
                 let current = corrected_scroll(ct_h, vp_h, cur_y as f32);
                 let new_y = scroll_pos_from_wheel(v_delta, ct_h, vp_h, current);
+                let at_bottom = current <= -(ct_h - vp_h).ceil() + 0.5;
+                if v_delta < 0.0
+                    && at_bottom
+                    && let Some(cb) = &on_overscroll_bottom
+                {
+                    cb.call(());
+                }
                 if new_y != cur_y {
                     controller.scroll_to_y(new_y);
                 }
@@ -718,6 +789,10 @@ impl ScrollArea {
                         let left = e.area.min_x();
                         if (*viewport_h.read() - h).abs() > 0.5 {
                             viewport_h.set(h);
+                            if stick_bottom {
+                                let target = -((*content_h.read() - h).max(0.).ceil());
+                                controller.scroll_to_y(target as i32);
+                            }
                         }
                         if (*viewport_w.read() - w).abs() > 0.5 {
                             viewport_w.set(w);
@@ -736,14 +811,20 @@ impl ScrollArea {
                             .offset_y(corrected_y)
                             .on_sized(move |e: Event<SizedEventData>| {
                                 let h = e.area.height();
-                                if (*content_h.read() - h).abs() > 0.5 {
+                                let grown = h - *content_h.read();
+                                if grown.abs() > 0.5 {
                                     content_h.set(h);
                                     if stick_bottom {
                                         let vp = *viewport_h.read();
                                         let target = -((h - vp).max(0.).ceil());
                                         controller.scroll_to_y(target as i32);
+                                    } else if *anchored.peek() != anchor_key {
+                                        let (_, y) = controller.into();
+                                        controller.stop();
+                                        controller.scroll_to_y(y - grown.round() as i32);
                                     }
                                 }
+                                anchored.set_if_modified(anchor_key);
                             })
                             .child(content_el),
                     )
@@ -786,6 +867,7 @@ impl PartialEq for ScrollArea {
             && self.horizontal == other.horizontal
             && self.content_width == other.content_width
             && self.stick_bottom == other.stick_bottom
+            && self.anchor_key == other.anchor_key
             && self.reset_key == other.reset_key
             && self.children == other.children
     }
@@ -834,7 +916,7 @@ impl Component for ScrollThumb {
                 Position::new_absolute().left(self.main_pos).bottom(2.),
                 Size::px(self.length),
                 Size::px(8.),
-                Layer::Relative(2),
+                Layer::Relative(999),
             )
         };
 
@@ -857,8 +939,21 @@ impl Component for ScrollThumb {
                 rect()
                     .width(bar_w)
                     .height(bar_h)
-                    .corner_radius(CornerRadius::new_all(12.))
+                    .corner_radius(rounded(12.))
                     .background(color.with_a(160)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn being_within_the_slop_of_the_end_counts_as_the_bottom() {
+        assert!(scrolled_to_bottom(1000., 300., -700.));
+        assert!(scrolled_to_bottom(1000., 300., -699.));
+        assert!(!scrolled_to_bottom(1000., 300., -600.));
+        assert!(scrolled_to_bottom(200., 300., 0.));
     }
 }

@@ -178,7 +178,7 @@ fn spawn_notification_handler(mut rx: oneclient_events::EventReceiver) {
                         }
                     }
                 },
-                Event::Signal(_) => {}
+                Event::Signal(_) | Event::Chat(_) => {}
                 Event::Game(GameEvent::Stage { cluster_id, stage }) => {
                     mp.suspend(|| tracing::info!(cluster_id, ?stage, "game stage"));
                 }
@@ -265,6 +265,7 @@ pub async fn ephemeral_state() -> LauncherResult<Arc<LauncherState>> {
         requester: RequestClient::new(oneclient_net::NetConfig::default())?,
         db,
         packages: PackageProviderRegistry::new(),
+        prefetches: Arc::default(),
     };
     let auth = Arc::new(oneclient_auth::AuthService::with_store(
         Default::default(),
@@ -307,6 +308,7 @@ pub async fn ephemeral_services() -> LauncherResult<LauncherServices> {
         requester: RequestClient::new(oneclient_net::NetConfig::default())?,
         db,
         packages: PackageProviderRegistry::new(),
+        prefetches: Arc::default(),
     })
 }
 

@@ -4,7 +4,7 @@ use oneclient_core::game::{Analytics, Persona};
 
 use crate::components::{Icon, IconType};
 use crate::i18n::{t, tf};
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, columns_for, flow_grid};
 use crate::utils::format_duration;
 
@@ -61,7 +61,10 @@ impl Component for TilesRow {
         let mut rest = vec![
             stat_tile(
                 t("oneclient.analytics.tiles.sessions"),
-                stats.session_count.to_string(),
+                tf(
+                    "oneclient.analytics.tiles.sessions_value",
+                    &[&stats.session_count],
+                ),
             ),
             stat_tile(
                 t("oneclient.analytics.tiles.avg_session"),
@@ -81,7 +84,10 @@ impl Component for TilesRow {
             ),
             stat_tile(
                 t("oneclient.analytics.tiles.days_played"),
-                stats.active_days.to_string(),
+                tf(
+                    "oneclient.analytics.tiles.days_played_value",
+                    &[&stats.active_days],
+                ),
             ),
         ];
 
@@ -149,7 +155,7 @@ fn hero_tile(caption: &str, value: String, note: String) -> Element {
         .child(
             label()
                 .text(caption.to_string())
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .color(colors::fg_secondary()),
         )
@@ -161,7 +167,7 @@ fn hero_tile(caption: &str, value: String, note: String) -> Element {
                 .child(
                     label()
                         .text(value)
-                        .font_size(30.)
+                        .font_size(text_size(30.))
                         .font_weight(FontWeight::BOLD)
                         .max_lines(1)
                         .color(colors::fg_primary()),
@@ -170,7 +176,7 @@ fn hero_tile(caption: &str, value: String, note: String) -> Element {
                     rect().margin(Gaps::new(0., 0., 5., 0.)).child(
                         label()
                             .text(note)
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .max_lines(1)
                             .color(colors::fg_secondary()),
                     ),
@@ -187,7 +193,7 @@ fn stat_tile(caption: &str, value: String) -> Element {
         .child(
             label()
                 .text(caption.to_string())
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .max_lines(1)
                 .width(Size::fill())
                 .color(colors::fg_secondary()),
@@ -195,7 +201,7 @@ fn stat_tile(caption: &str, value: String) -> Element {
         .child(
             label()
                 .text(value)
-                .font_size(24.)
+                .font_size(text_size(24.))
                 .font_weight(FontWeight::BOLD)
                 .max_lines(1)
                 .color(colors::fg_primary()),
@@ -221,7 +227,7 @@ fn persona_badge(persona: Persona) -> Element {
         .cross_align(Alignment::Center)
         .spacing(7.)
         .padding(Gaps::new_symmetric(6., 11.))
-        .corner_radius(CornerRadius::new_all(8.))
+        .corner_radius(rounded(8.))
         .background(colors::component_bg())
         .border(border_all_color(1., colors::component_border()))
         .child(
@@ -230,21 +236,53 @@ fn persona_badge(persona: Persona) -> Element {
                 .color(colors::brand()),
         )
         .child(
-            label()
-                .text(persona.title().to_string())
-                .font_size(13.)
-                .font_weight(FontWeight::SEMI_BOLD)
+            // One paragraph so the smaller description shares the title's baseline
+            paragraph()
                 .max_lines(1)
-                .color(colors::fg_primary()),
-        )
-        .child(
-            label()
-                .text(persona.description().to_string())
-                .font_size(11.)
-                .max_lines(1)
-                .color(colors::fg_secondary()),
+                .span(
+                    Span::new(persona_title(persona))
+                        .font_size(text_size(13.))
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .color(colors::fg_primary()),
+                )
+                .child(rect().width(Size::px(7.)).height(Size::px(1.)))
+                .span(
+                    Span::new(persona_description(persona))
+                        .font_size(text_size(11.))
+                        .color(colors::fg_secondary()),
+                ),
         )
         .into_element()
+}
+
+fn persona_title(persona: Persona) -> &'static str {
+    match persona {
+        Persona::Veteran => t("oneclient.analytics.badge.veteran.title"),
+        Persona::Marathoner => t("oneclient.analytics.badge.marathoner.title"),
+        Persona::Regular => t("oneclient.analytics.badge.regular.title"),
+        Persona::Loyalist => t("oneclient.analytics.badge.loyalist.title"),
+        Persona::Explorer => t("oneclient.analytics.badge.explorer.title"),
+        Persona::NightOwl => t("oneclient.analytics.badge.night_owl.title"),
+        Persona::EarlyBird => t("oneclient.analytics.badge.early_bird.title"),
+        Persona::WeekendWarrior => t("oneclient.analytics.badge.weekend_warrior.title"),
+        Persona::Gamer => t("oneclient.analytics.badge.gamer.title"),
+        Persona::Sprinter => t("oneclient.analytics.badge.sprinter.title"),
+    }
+}
+
+fn persona_description(persona: Persona) -> &'static str {
+    match persona {
+        Persona::Veteran => t("oneclient.analytics.badge.veteran.description"),
+        Persona::Marathoner => t("oneclient.analytics.badge.marathoner.description"),
+        Persona::Regular => t("oneclient.analytics.badge.regular.description"),
+        Persona::Loyalist => t("oneclient.analytics.badge.loyalist.description"),
+        Persona::Explorer => t("oneclient.analytics.badge.explorer.description"),
+        Persona::NightOwl => t("oneclient.analytics.badge.night_owl.description"),
+        Persona::EarlyBird => t("oneclient.analytics.badge.early_bird.description"),
+        Persona::WeekendWarrior => t("oneclient.analytics.badge.weekend_warrior.description"),
+        Persona::Gamer => t("oneclient.analytics.badge.gamer.description"),
+        Persona::Sprinter => t("oneclient.analytics.badge.sprinter.description"),
+    }
 }
 
 fn persona_icon(persona: Persona) -> IconType {

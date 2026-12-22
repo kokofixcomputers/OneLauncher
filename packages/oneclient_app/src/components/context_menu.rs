@@ -1,7 +1,7 @@
 use freya::prelude::*;
 
 use crate::components::{Icon, IconType, OVERLAY_BASE_LEVEL, OverlayPopup};
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::clamp_to_window;
 
 /// Panel padding and border on both axes, which the measured list sits inside of
@@ -132,7 +132,7 @@ impl Component for ContextMenu {
                     rect().padding(Gaps::new(6., 8., 4., 8.)).child(
                         label()
                             .text(title.clone())
-                            .font_size(11.)
+                            .font_size(text_size(11.))
                             .font_weight(FontWeight::SEMI_BOLD)
                             .max_lines(1)
                             .color(colors::fg_secondary()),
@@ -189,7 +189,7 @@ impl Component for ContextMenu {
         let panel = rect()
             .vertical()
             .padding(Gaps::new_all(6.))
-            .corner_radius(CornerRadius::new_all(12.))
+            .corner_radius(rounded(12.))
             .background(colors::card())
             .border(
                 Border::new()
@@ -201,6 +201,7 @@ impl Component for ContextMenu {
                         left: 1.,
                     }),
             )
+            .shadow(Shadow::from((0., 8., 24., 0., Color::from_argb(110, 0, 0, 0))))
             .opacity(if placed { 1. } else { 0. })
             .child(list);
 
@@ -249,7 +250,7 @@ impl Component for ContextMenuRow {
             .cross_align(Alignment::Center)
             .spacing(8.)
             .padding(Gaps::new_symmetric(5., 8.))
-            .corner_radius(CornerRadius::new_all(6.))
+            .corner_radius(rounded(6.))
             .background(if *hovered.read() {
                 colors::component_bg_hover()
             } else {
@@ -266,7 +267,7 @@ impl Component for ContextMenuRow {
             .child(
                 label()
                     .text(self.label.clone())
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .max_lines(1)
                     .color(color),

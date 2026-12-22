@@ -2,7 +2,7 @@ use freya::animation::*;
 use freya::prelude::*;
 use freya::router::RouterContext;
 
-use crate::components::{Button, Icon, IconType};
+use crate::components::{Button, Icon, IconType, LobbyHeroChip};
 use oneclient_common::parse_mc_version;
 use oneclient_core::clusters::ClusterKind;
 
@@ -12,9 +12,9 @@ use crate::hooks::{
 };
 use crate::i18n::t;
 use crate::routes::Route;
-use crate::theme::colors;
+use crate::theme::{colors, text_size};
 use crate::utils::sort_clusters_for_home;
-use crate::view::app::{launch_button_state, launch_syncing, shared_dir_taken};
+use crate::view::app::{folder_in_use, launch_button_state, launch_syncing};
 
 #[derive(PartialEq)]
 pub struct ActiveClusterPanel;
@@ -71,29 +71,29 @@ impl Component for ActiveClusterPanel {
                 .child(
                     label()
                         .text(t("oneclient.components.active_cluster_panel.empty"))
-                        .font_size(24.)
+                        .font_size(text_size(24.))
                         .color(colors::on_art_secondary()),
-                );
+                )
+                .child(LobbyHeroChip);
         };
 
-        let version = format!("{} {}", cluster.mc_version, cluster.mc_loader);
+        let version = cluster.default_name();
         let (title, subtitle) = if cluster.user_created && cluster.kind != ClusterKind::OneClient {
             (cluster.name.clone(), version)
         } else {
-            let subtitle = match metadata {
-                Some(m) => format!("OneClient · {}", m.name),
-                None => "OneClient".to_string(),
-            };
-            let title = if cluster.user_created {
+            let mut parts = vec!["OneClient".to_string()];
+            let title = if cluster.has_own_name() {
+                parts.push(version);
                 cluster.name.clone()
             } else {
                 version
             };
-            (title, subtitle)
+            parts.extend(metadata.map(|m| m.name.clone()));
+            (title, parts.join(" · "))
         };
         let cluster_id = cluster.id;
         let syncing = launch_syncing(&launcher, cluster.uses_bundles());
-        let shared_dir_taken = shared_dir_taken(&game, &sorted, cluster_id);
+        let (shared_dir_taken, launch_tooltip) = folder_in_use(&game, &sorted, cluster_id);
 
         rect()
             .vertical()
@@ -108,7 +108,7 @@ impl Component for ActiveClusterPanel {
                     .width(Size::fill())
                     .max_lines(1)
                     .text_overflow(TextOverflow::Ellipsis)
-                    .font_size(56.)
+                    .font_size(text_size(56.))
                     .line_height(1.1)
                     .font_weight(FontWeight::BOLD)
                     .color(colors::on_art()),
@@ -116,7 +116,7 @@ impl Component for ActiveClusterPanel {
             .child(
                 label()
                     .text(subtitle)
-                    .font_size(16.)
+                    .font_size(text_size(16.))
                     .font_weight(FontWeight::SEMI_BOLD)
                     .color(colors::on_art_secondary()),
             )
@@ -130,9 +130,11 @@ impl Component for ActiveClusterPanel {
                         cluster_id,
                         dispatch,
                         launch_button_state(&game, cluster_id, syncing, shared_dir_taken),
+                        launch_tooltip,
                     ))
                     .child(cluster_settings_button(cluster_id)),
             )
+            .child(LobbyHeroChip)
     }
 }
 
@@ -140,14 +142,16 @@ fn launch_button(
     cluster_id: i64,
     dispatch: crate::Actions,
     state: (&'static str, bool),
+    tooltip: Option<String>,
 ) -> impl IntoElement {
     let (label, enabled) = state;
     Button::new()
         .primary()
         .medium()
-        .font_size(16.)
+        .font_size(text_size(16.))
         .font_weight(FontWeight::from(450))
         .enabled(enabled)
+        .map(tooltip.filter(|_| !enabled), Button::tooltip)
         .padding(Gaps::new_symmetric(8., 24.))
         .on_press(move |_| {
             if enabled {
@@ -161,6 +165,7 @@ fn cluster_settings_button(cluster_id: i64) -> impl IntoElement {
     Button::new()
         .ghost()
         .icon()
+        .foreground(colors::on_art())
         .tooltip(t("oneclient.components.active_cluster_panel.settings"))
         .on_press(move |_| {
             let _ = RouterContext::get().push(Route::ClusterOverview { cluster_id });

@@ -26,8 +26,8 @@ pub use bad_mods::{
     fetch_explanation, fetch_improvements, load_bad_mods, refresh_bad_mods, resolve_alternatives,
 };
 pub use dependencies::{
-    DependencyResolution, ModInstallTarget, ResolvedDependency, find_mod_for_cluster,
-    pick_version, resolve_required, resolves_dependencies,
+    DependencyResolution, ModInstallTarget, ModLookup, ResolvedDependency, artifact_mod_id,
+    find_mod_for_cluster, pick_version, resolve_required, resolves_dependencies,
 };
 pub use error::{PackageError, PackageResult};
 pub use file_identity::{FileIdentity, curseforge_fingerprint};
@@ -40,7 +40,8 @@ pub use metadata_cache::{
     read_cached_package_meta,
 };
 pub use dependents::{
-    DependentPackage, DisableImpact, DisableRoot, disable_impact, ensure_cluster_dependencies,
+    DependentPackage, DisableImpact, DisablePlan, DisableRoot, apply_disable, disable_impact,
+    ensure_cluster_dependencies, plan_disable,
 };
 pub use oneclient_common::domain::{ContentType, GameLoader, HashAlgorithm, ProviderId};
 pub use provider::{PackageProvider, PackageProviderRegistry};
@@ -49,5 +50,18 @@ pub use types::*;
 pub use updates::{
     BrowserPackageUpdate, BrowserUpdateCheck, apply_browser_package_update,
     cached_browser_package_updates, check_browser_package_updates, refresh_browser_package_updates,
-    skip_browser_package_update,
+    refresh_browser_package_updates_for, skip_browser_package_update,
 };
+
+
+// Dependency resolution and content writes from any launcher entry point can
+// overlap. Undo needs both to settle before it checks and removes links.
+static PACKAGE_MUTATIONS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+pub async fn package_mutation_guard() -> tokio::sync::RwLockReadGuard<'static, ()> {
+    PACKAGE_MUTATIONS.read().await
+}
+
+pub async fn exclusive_package_mutation_guard() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    PACKAGE_MUTATIONS.write().await
+}

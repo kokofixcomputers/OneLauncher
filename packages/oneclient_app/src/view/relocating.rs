@@ -1,5 +1,4 @@
 use freya::prelude::*;
-use freya::router::RouterContext;
 use oneclient_core::relocate::{RelocationOutcome, RelocationPlan};
 use oneclient_core::storage::format_bytes;
 
@@ -7,7 +6,8 @@ use crate::Route;
 use crate::components::{Button, Icon, IconType, progress_track};
 use crate::hooks::{Actions, use_dispatch, use_relocation};
 use crate::i18n::{t, tf};
-use crate::theme::colors;
+use crate::layout::replace_route;
+use crate::theme::{colors, text_size};
 use crate::ui::{note, path_block};
 
 #[derive(PartialEq)]
@@ -20,7 +20,7 @@ impl Component for Relocating {
 
         let Some(plan) = relocation.plan.clone() else {
             // Landed here without a move in flight
-            let _ = RouterContext::get().replace(Route::SettingsLauncher {});
+            replace_route(Route::SettingsLauncher {});
             return rect().into_element();
         };
 
@@ -65,7 +65,7 @@ fn copying(plan: &RelocationPlan, copied: u64, total: u64) -> Element {
                     "oneclient.relocating.copying.progress",
                     &[&format_bytes(copied), &format_bytes(total)],
                 ))
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .color(colors::fg_secondary()),
         )
         .child(note(
@@ -106,7 +106,7 @@ fn moved(outcome: &RelocationOutcome, actions: Actions) -> Element {
         .child(
             label()
                 .text(t("oneclient.relocating.moved.old_copy"))
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .max_lines(3)
                 .color(colors::fg_secondary()),
         )
@@ -132,7 +132,7 @@ fn failed(message: String, actions: Actions) -> Element {
         .child(
             label()
                 .text(t("oneclient.relocating.failed.body"))
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .max_lines(2)
                 .color(colors::fg_secondary()),
         )
@@ -145,7 +145,7 @@ fn back_button(actions: Actions) -> Button {
         .secondary()
         .on_press(move |_| {
             actions.end_relocation();
-            let _ = RouterContext::get().replace(Route::SettingsLauncher {});
+            replace_route(Route::SettingsLauncher {});
         })
         .text(t("oneclient.relocating.back_to_settings"))
 }
@@ -167,7 +167,7 @@ fn heading(icon: IconType, title: &'static str, tint: Color) -> impl IntoElement
         .child(
             label()
                 .text(title)
-                .font_size(18.)
+                .font_size(text_size(18.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .color(colors::fg_primary()),
         )

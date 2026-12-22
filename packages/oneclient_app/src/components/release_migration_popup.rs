@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use accesskit::Toggled;
+
 use freya::prelude::*;
 use freya::router::use_route;
 use oneclient_common::domain::{ContentType, GameLoader};
@@ -9,8 +11,8 @@ use oneclient_content::packages::release_migration::{
     ReleaseMigrationSkip, SkipReason, WAITLIST_DAYS,
 };
 use oneclient_content::packages::{CachedPackageMeta, ProviderId};
-use oneclient_core::clusters::Cluster;
 
+use crate::components::cluster_menu::cluster_title;
 use crate::components::{
     Button, Dropdown, DynamicArt, Icon, IconType, OverlayPopup, ScrollArea, checkbox_labeled,
 };
@@ -20,8 +22,8 @@ use crate::hooks::{
 };
 use crate::i18n::{t, tf};
 use crate::routes::Route;
-use crate::state::{ReleaseMigrationPrompt, ReleasePlanState};
-use crate::theme::colors;
+use crate::state::{MigrationDirection, ReleaseMigrationPrompt, ReleasePlanState};
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::{ImageFallbackExt, border_all_color};
 use crate::utils::format_size;
 
@@ -76,13 +78,10 @@ fn blocked_by_route(route: &Route) -> bool {
             | Route::OnboardingLanguage {}
             | Route::OnboardingAccount {}
             | Route::OnboardingPreferences {}
+            | Route::OnboardingBundlePicker {}
             | Route::OnboardingBundles {}
             | Route::OnboardingSummary {}
     )
-}
-
-fn cluster_title(cluster: &Cluster) -> String {
-    cluster.name.clone()
 }
 
 fn selection_key(package: &ReleaseMigrationPackage, source_id: i64) -> SelectionKey {
@@ -173,7 +172,12 @@ impl Component for ReleaseMigrationPopup {
             return rect().into_element();
         }
 
-        let target_running = game.is_running(prompt.target.id);
+        let running = prompt
+            .source()
+            .into_iter()
+            .chain(prompt.target())
+            .find(|cluster| game.is_running(cluster.id))
+            .map(cluster_title);
         let close = dispatch.clone();
         let panel_dispatch = dispatch.clone();
 
@@ -193,7 +197,7 @@ impl Component for ReleaseMigrationPopup {
                         wont_open,
                         deps_open,
                         copy_configs,
-                        target_running,
+                        running,
                     )),
             )
             .into_element()
@@ -210,7 +214,7 @@ fn dialog(
     wont_open: State<bool>,
     deps_open: State<bool>,
     copy_configs: State<bool>,
-    target_running: bool,
+    running: Option<String>,
 ) -> impl IntoElement {
     let plan = match prompt.plan() {
         Some(ReleasePlanState::Ready(plan)) => Some(plan),
@@ -224,7 +228,7 @@ fn dialog(
         .max_width(Size::window_percent(95.))
         .max_height(Size::window_percent(92.))
         .overflow(Overflow::Clip)
-        .corner_radius(CornerRadius::new_all(18.))
+        .corner_radius(rounded(18.))
         .background(colors::page_elevated())
         .border(border_all_color(1., colors::component_border()))
         .shadow(Shadow::from((
@@ -246,7 +250,7 @@ fn dialog(
             wont_open,
             deps_open,
             copy_configs,
-            target_running,
+            running,
         ))
 }
 
@@ -255,7 +259,7 @@ fn art_panel(
     plan: Option<&ReleaseMigrationPlan>,
     excluded: &HashSet<SelectionKey>,
 ) -> impl IntoElement {
-    let target = &prompt.target;
+    let target = prompt.target().unwrap_or(&prompt.home);
     let parsed = parse_mc_version(&target.mc_version);
     let art = parsed
         .map(|parsed| DynamicArt::for_version(parsed.major, parsed.key(), Some(target.mc_loader)));
@@ -267,7 +271,7 @@ fn art_panel(
             _ => target.mc_loader.to_string(),
         });
     }
-    if let Some(java) = prompt.java_major {
+    if let Some(java) = prompt.java_major() {
         runtime.push(tf("oneclient.components.release_migration.java", &[&java]));
     }
 
@@ -306,7 +310,7 @@ fn art_panel(
                         .child(
                             label()
                                 .text(cluster_title(target))
-                                .font_size(32.)
+                                .font_size(text_size(32.))
                                 .font_weight(FontWeight::BOLD)
                                 .max_lines(1)
                                 .color(Color::WHITE),
@@ -314,7 +318,7 @@ fn art_panel(
                         .maybe_child((!runtime.is_empty()).then(|| {
                             label()
                                 .text(runtime.join(" · "))
-                                .font_size(13.)
+                                .font_size(text_size(13.))
                                 .margin(Gaps::new(12., 0., 0., 0.))
                                 .color(colors::on_art())
                         }))
@@ -405,14 +409,14 @@ fn summary_row(name: &str, value: String, name_color: Color) -> impl IntoElement
         .child(
             label()
                 .text(name.to_string())
-                .font_size(13.)
+                .font_size(text_size(13.))
                 .width(Size::flex(1.))
                 .color(name_color),
         )
         .child(
             label()
                 .text(value)
-                .font_size(13.)
+                .font_size(text_size(13.))
                 .font_weight(FontWeight::MEDIUM)
                 .color(Color::WHITE),
         )
@@ -429,21 +433,21 @@ fn content_panel(
     wont_open: State<bool>,
     deps_open: State<bool>,
     copy_configs: State<bool>,
-    target_running: bool,
+    running: Option<String>,
 ) -> impl IntoElement {
     let close = dispatch.clone();
     let picker_dispatch = dispatch.clone();
-    let source_title = prompt.source().map(cluster_title).unwrap_or_default();
-
-    let target_title = if prompt.target.user_created {
-        prompt.target.name.as_str()
-    } else {
-        prompt.target.mc_version.as_str()
-    };
-    let subtitle = tf(
-        "oneclient.components.release_migration.subtitle",
-        &[&target_title, &source_title],
-    );
+    let toggle = direction_toggle(prompt, &dispatch);
+    let subtitle = prompt
+        .source()
+        .zip(prompt.target())
+        .map(|(source, target)| {
+            tf(
+                "oneclient.components.release_migration.subtitle",
+                &[&cluster_title(target), &cluster_title(source)],
+            )
+        })
+        .unwrap_or_default();
 
     rect()
         .vertical()
@@ -466,7 +470,7 @@ fn content_panel(
                         .child(
                             label()
                                 .text(t("oneclient.components.release_migration.title"))
-                                .font_size(21.)
+                                .font_size(text_size(21.))
                                 .font_weight(FontWeight::SEMI_BOLD)
                                 .width(Size::flex(1.))
                                 .max_lines(1)
@@ -487,12 +491,13 @@ fn content_panel(
                 .child(
                     label()
                         .text(subtitle)
-                        .font_size(13.)
+                        .font_size(text_size(13.))
                         .max_lines(2)
                         .margin(Gaps::new(4., 0., 0., 0.))
                         .color(colors::fg_secondary()),
                 )
-                .child(source_picker(prompt, picker_dispatch))
+                .maybe_child(toggle)
+                .child(partner_picker(prompt, picker_dispatch))
                 .child(tab_row(plan, excluded, tab))
                 .child(package_list(
                     prompt, plan, meta, excluded, tab, wont_open, deps_open,
@@ -510,37 +515,77 @@ fn content_panel(
             dispatch,
             excluded,
             copy_configs,
-            target_running,
+            running,
         ))
 }
 
-fn source_picker(prompt: &ReleaseMigrationPrompt, dispatch: crate::Actions) -> impl IntoElement {
-    let sources: Vec<i64> = prompt.sources.iter().map(|cluster| cluster.id).collect();
-    let options: Vec<String> = prompt.sources.iter().map(cluster_title).collect();
-    let selected = prompt.source().map(cluster_title).unwrap_or_default();
+fn direction_toggle(prompt: &ReleaseMigrationPrompt, dispatch: &crate::Actions) -> Option<Element> {
+    if prompt.inbound.is_empty() || prompt.outbound.is_empty() {
+        return None;
+    }
+    let home = cluster_title(&prompt.home);
+    let mut pills = rect()
+        .horizontal()
+        .spacing(8.)
+        .margin(Gaps::new(18., 0., 0., 0.));
+    for (direction, key) in [
+        (
+            MigrationDirection::Into,
+            "oneclient.components.release_migration.direction.into",
+        ),
+        (
+            MigrationDirection::From,
+            "oneclient.components.release_migration.direction.from",
+        ),
+    ] {
+        let dispatch = dispatch.clone();
+        pills = pills.child(tab_pill(
+            tf(key, &[&home]),
+            prompt.direction == direction,
+            move || dispatch.set_migration_direction(direction),
+        ));
+    }
+    Some(pills.into_element())
+}
+
+fn partner_picker(prompt: &ReleaseMigrationPrompt, dispatch: crate::Actions) -> impl IntoElement {
+    let others = prompt.others();
+    let ids: Vec<i64> = others.iter().map(|cluster| cluster.id).collect();
+    let options: Vec<String> = others.iter().map(cluster_title).collect();
+    let selected = prompt.other().map(cluster_title).unwrap_or_default();
+
+    let picker = Dropdown::new(selected, options)
+        .outlined()
+        .width(Size::px(212.))
+        .height(Size::px(32.))
+        .on_select(move |index: usize| {
+            if let Some(id) = ids.get(index) {
+                dispatch.pick_migration_partner(*id);
+            }
+        })
+        .into_element();
+    let home = label()
+        .text(cluster_title(&prompt.home))
+        .font_size(text_size(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .max_lines(1)
+        .color(colors::fg_primary())
+        .into_element();
+    let arrow = Icon::new(IconType::ArrowRight)
+        .size(16.)
+        .color(colors::fg_secondary())
+        .into_element();
+    let sides = match prompt.direction {
+        MigrationDirection::Into => vec![picker, arrow, home],
+        MigrationDirection::From => vec![home, arrow, picker],
+    };
 
     rect()
         .horizontal()
         .cross_align(Alignment::Center)
         .spacing(12.)
-        .margin(Gaps::new(18., 0., 0., 0.))
-        .child(
-            label()
-                .text(t("oneclient.components.release_migration.migrate_from"))
-                .font_size(13.)
-                .color(colors::fg_secondary()),
-        )
-        .child(
-            Dropdown::new(selected, options)
-                .outlined()
-                .width(Size::px(212.))
-                .height(Size::px(32.))
-                .on_select(move |index: usize| {
-                    if let Some(source_id) = sources.get(index) {
-                        dispatch.select_release_migration_source(*source_id);
-                    }
-                }),
-        )
+        .margin(Gaps::new(14., 0., 0., 0.))
+        .children(sides)
 }
 
 fn tab_row(
@@ -587,6 +632,8 @@ fn tab_row(
             rect()
                 .padding(Gaps::new_symmetric(6., 4.))
                 .cursor(CursorIcon::Pointer)
+                .a11y_focusable(true)
+                .a11y_role(AccessibilityRole::Button)
                 .on_press(move |_| {
                     let mut set = excluded.write();
                     if any_selected {
@@ -604,7 +651,7 @@ fn tab_row(
                         } else {
                             t("oneclient.components.release_migration.select_all")
                         })
-                        .font_size(13.)
+                        .font_size(text_size(13.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .color(colors::fg_primary()),
                 )
@@ -616,7 +663,7 @@ fn tab_pill(text: String, active: bool, mut on_press: impl FnMut() + 'static) ->
         .height(Size::px(34.))
         .padding(Gaps::new_symmetric(0., 13.))
         .center()
-        .corner_radius(CornerRadius::new_all(8.))
+        .corner_radius(rounded(8.))
         .background(if active {
             colors::brand()
         } else {
@@ -631,11 +678,14 @@ fn tab_pill(text: String, active: bool, mut on_press: impl FnMut() + 'static) ->
             },
         ))
         .cursor(CursorIcon::Pointer)
+        .a11y_focusable(true)
+        .a11y_role(AccessibilityRole::Tab)
+        .a11y_builder(move |node| node.set_selected(active))
         .on_press(move |_| on_press())
         .child(
             label()
                 .text(text)
-                .font_size(14.)
+                .font_size(text_size(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .color(if active {
                     colors::on_brand()
@@ -655,6 +705,10 @@ fn package_list(
     deps_open: State<bool>,
 ) -> impl IntoElement {
     let source_title = prompt.source().map(cluster_title).unwrap_or_default();
+    let target_version = prompt
+        .target()
+        .map(|target| target.mc_version.clone())
+        .unwrap_or_default();
 
     let message = match (prompt.plan(), plan) {
         (Some(ReleasePlanState::Loading) | None, _) => {
@@ -693,11 +747,18 @@ fn package_list(
     };
 
     if rows.is_empty() && skipped.is_empty() && dependencies.is_empty() {
-        return list_message(tf(
-            "oneclient.components.release_migration.nothing_compatible",
-            &[&source_title, &prompt.target.mc_version],
-        ))
-        .into_element();
+        let message = if plan.packages.is_empty() && plan.dependencies.is_empty() {
+            tf(
+                "oneclient.components.release_migration.nothing_compatible",
+                &[&source_title, &target_version],
+            )
+        } else {
+            tf(
+                "oneclient.components.release_migration.nothing_in_tab",
+                &[&target_version],
+            )
+        };
+        return list_message(message).into_element();
     }
 
     let mut scroll = ScrollArea::new()
@@ -825,7 +886,7 @@ fn package_list(
                             "oneclient.components.release_migration.waitlist",
                             &[mc_version, &WAITLIST_DAYS],
                         ))
-                        .font_size(12.)
+                        .font_size(text_size(12.))
                         .max_lines(1)
                         .margin(Gaps::new(0., 12., 6., 12.))
                         .color(colors::fg_secondary()),
@@ -877,11 +938,14 @@ fn selected_hashes(
 }
 
 fn build_label(prompt: &ReleaseMigrationPrompt) -> String {
-    let mc_version = &prompt.target.mc_version;
+    let Some(target) = prompt.target() else {
+        return String::new();
+    };
+    let mc_version = &target.mc_version;
     if !prompt.is_cross_loader() {
         return mc_version.clone();
     }
-    match prompt.target.mc_loader {
+    match target.mc_loader {
         GameLoader::Ornithe => format!("Ornithe {mc_version}"),
         loader => format!("{loader} {mc_version}"),
     }
@@ -934,7 +998,7 @@ fn section_header(
         .spacing(10.)
         .margin(Gaps::new(if after_content { 10. } else { 0. }, 0., 6., 0.))
         .padding(Gaps::new_symmetric(0., 12.))
-        .corner_radius(CornerRadius::new_all(8.))
+        .corner_radius(rounded(8.))
         .background(colors::ghost_overlay())
         .border(border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner))
         .cursor(CursorIcon::Pointer)
@@ -943,14 +1007,14 @@ fn section_header(
         .child(
             label()
                 .text(title)
-                .font_size(13.)
+                .font_size(text_size(13.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .color(colors::fg_primary()),
         )
         .child(
             label()
                 .text(subtitle.unwrap_or_default())
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .width(Size::flex(1.))
                 .max_lines(1)
                 .color(colors::fg_secondary()),
@@ -979,7 +1043,7 @@ struct DependencyRow {
 }
 
 impl KeyExt for DependencyRow {
-    fn write_key(&mut self) -> &mut DiffKey {
+    fn key_mut(&mut self) -> &mut DiffKey {
         &mut self.key
     }
 }
@@ -991,7 +1055,7 @@ impl Component for DependencyRow {
             Some((url, bytes)) => rect()
                 .width(Size::px(ROW_ICON))
                 .height(Size::px(ROW_ICON))
-                .corner_radius(CornerRadius::new_all(8.))
+                .corner_radius(rounded(8.))
                 .overflow(Overflow::Clip)
                 .child(
                     ImageViewer::new((url, bytes))
@@ -1022,7 +1086,7 @@ impl Component for DependencyRow {
                     .child(
                         label()
                             .text(self.name.clone())
-                            .font_size(14.)
+                            .font_size(text_size(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .max_lines(1)
                             .width(Size::fill())
@@ -1035,7 +1099,7 @@ impl Component for DependencyRow {
                                 provider_label(self.provider),
                                 self.version_name
                             ))
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .max_lines(1)
                             .width(Size::fill())
                             .color(colors::fg_secondary()),
@@ -1044,13 +1108,13 @@ impl Component for DependencyRow {
             .maybe_child((self.size > 0).then(|| {
                 label()
                     .text(format_size(self.size))
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .color(colors::fg_secondary())
             }))
             .child(
                 label()
                     .text(self.required_by.clone())
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .width(Size::px(REQUIRED_BY_W))
                     .max_lines(1)
                     .text_align(TextAlign::End)
@@ -1076,7 +1140,7 @@ struct SkippedRow {
 }
 
 impl KeyExt for SkippedRow {
-    fn write_key(&mut self) -> &mut DiffKey {
+    fn key_mut(&mut self) -> &mut DiffKey {
         &mut self.key
     }
 }
@@ -1088,7 +1152,7 @@ impl Component for SkippedRow {
             Some((url, bytes)) => rect()
                 .width(Size::px(SKIPPED_ICON))
                 .height(Size::px(SKIPPED_ICON))
-                .corner_radius(CornerRadius::new_all(6.))
+                .corner_radius(rounded(6.))
                 .overflow(Overflow::Clip)
                 .child(
                     ImageViewer::new((url, bytes))
@@ -1116,7 +1180,7 @@ impl Component for SkippedRow {
             .child(
                 label()
                     .text(self.name.clone())
-                    .font_size(14.)
+                    .font_size(text_size(14.))
                     .font_weight(FontWeight::MEDIUM)
                     .width(Size::px(SKIPPED_NAME_W))
                     .max_lines(1)
@@ -1125,7 +1189,7 @@ impl Component for SkippedRow {
             .child(
                 label()
                     .text(self.reason.clone())
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .width(Size::flex(1.))
                     .max_lines(1)
                     .color(colors::fg_secondary()),
@@ -1141,7 +1205,7 @@ fn list_message(text: String) -> impl IntoElement {
         .child(
             label()
                 .text(text)
-                .font_size(13.)
+                .font_size(text_size(13.))
                 .color(colors::fg_secondary()),
         )
 }
@@ -1152,7 +1216,7 @@ fn footer(
     dispatch: crate::Actions,
     excluded: State<HashSet<SelectionKey>>,
     copy_configs: State<bool>,
-    target_running: bool,
+    running: Option<String>,
 ) -> impl IntoElement {
     let dismiss = dispatch.clone();
 
@@ -1186,18 +1250,22 @@ fn footer(
         &[&count, &total, &format_size(bytes)],
     );
 
-    let enabled = count > 0 && !target_running;
+    let target_name = prompt.target().map(cluster_title).unwrap_or_default();
+    let enabled = count > 0 && running.is_none();
     let mut migrate = Button::new()
         .primary()
         .enabled(enabled)
         .on_press(move |_| {
             dispatch.migrate_release_packages(chosen.clone(), *copy_configs.peek());
         })
-        .text(t("oneclient.components.release_migration.migrate"));
-    if target_running {
+        .text(tf(
+            "oneclient.components.release_migration.copy_into",
+            &[&target_name],
+        ));
+    if let Some(running) = running {
         migrate = migrate.tooltip(tf(
             "oneclient.components.release_migration.close_target",
-            &[&prompt.target.name],
+            &[&running],
         ));
     }
 
@@ -1212,12 +1280,12 @@ fn footer(
         .child(
             label()
                 .text(summary)
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .width(Size::flex(1.))
                 .max_lines(2)
                 .color(colors::fg_secondary()),
         )
-        .maybe_child(prompt.target_dedicated.then(|| {
+        .maybe_child(prompt.can_copy_configs().then(|| {
             checkbox_labeled(
                 copy_configs,
                 t("oneclient.components.release_migration.copy_configs"),
@@ -1255,7 +1323,7 @@ impl PartialEq for MigrationRow {
 }
 
 impl KeyExt for MigrationRow {
-    fn write_key(&mut self) -> &mut DiffKey {
+    fn key_mut(&mut self) -> &mut DiffKey {
         &mut self.key
     }
 }
@@ -1272,7 +1340,7 @@ impl Component for MigrationRow {
             Some((url, bytes)) => rect()
                 .width(Size::px(ROW_ICON))
                 .height(Size::px(ROW_ICON))
-                .corner_radius(CornerRadius::new_all(8.))
+                .corner_radius(rounded(8.))
                 .overflow(Overflow::Clip)
                 .child(
                     ImageViewer::new((url, bytes))
@@ -1295,7 +1363,7 @@ impl Component for MigrationRow {
             .cross_align(Alignment::Center)
             .spacing(14.)
             .padding(Gaps::new_symmetric(0., 12.))
-            .corner_radius(CornerRadius::new_all(10.))
+            .corner_radius(rounded(10.))
             .background(if *hovered.read() {
                 colors::ghost_overlay()
             } else {
@@ -1304,6 +1372,10 @@ impl Component for MigrationRow {
             .cursor(CursorIcon::Pointer)
             .on_pointer_enter(move |_| hovered.set(true))
             .on_pointer_leave(move |_| hovered.set(false))
+            .a11y_focusable(true)
+            .a11y_role(AccessibilityRole::CheckBox)
+            .a11y_alt(self.name.clone())
+            .a11y_builder(move |node| node.set_toggled(Toggled::from(selected)))
             .on_press(move |_| {
                 let mut set = excluded.write();
                 if selected {
@@ -1321,7 +1393,7 @@ impl Component for MigrationRow {
                     .child(
                         label()
                             .text(self.name.clone())
-                            .font_size(14.)
+                            .font_size(text_size(14.))
                             .font_weight(FontWeight::MEDIUM)
                             .max_lines(1)
                             .width(Size::fill())
@@ -1337,7 +1409,7 @@ impl Component for MigrationRow {
                                     &[&provider, &self.package.version_name],
                                 )
                             })
-                            .font_size(12.)
+                            .font_size(text_size(12.))
                             .max_lines(1)
                             .width(Size::fill())
                             .color(colors::fg_secondary()),
@@ -1346,7 +1418,7 @@ impl Component for MigrationRow {
             .maybe_child((self.package.size > 0).then(|| {
                 label()
                     .text(format_size(self.package.size))
-                    .font_size(12.)
+                    .font_size(text_size(12.))
                     .color(colors::fg_secondary())
             }))
             .child(check_box(selected))
@@ -1358,7 +1430,7 @@ fn placeholder_icon() -> impl IntoElement {
         .width(Size::px(ROW_ICON))
         .height(Size::px(ROW_ICON))
         .center()
-        .corner_radius(CornerRadius::new_all(8.))
+        .corner_radius(rounded(8.))
         .border(border_all_color(1., colors::component_border()).alignment(BorderAlignment::Inner))
         .child(
             Icon::new(IconType::DotsGrid)
@@ -1372,7 +1444,7 @@ fn check_box(checked: bool) -> impl IntoElement {
         .width(Size::px(CHECK_SIZE))
         .height(Size::px(CHECK_SIZE))
         .center()
-        .corner_radius(CornerRadius::new_all(6.))
+        .corner_radius(rounded(6.))
         .background(if checked {
             colors::brand()
         } else {

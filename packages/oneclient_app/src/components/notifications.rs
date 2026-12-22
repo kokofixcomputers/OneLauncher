@@ -1,15 +1,18 @@
 use freya::{
-    animation::{AnimNum, Ease, OnCreation, use_animation},
+    animation::{AnimNum, Ease, use_animation},
     prelude::*,
 };
 use oneclient_events::Level;
 
 use crate::{
-    components::{Button, ButtonVariant, Icon, IconType, OverlayPopup, ScrollArea, progress_track},
+    components::{
+        Button, ButtonVariant, Icon, IconType, OverlayPopup, ScrollArea, popup_surface,
+        progress_track, use_popup_intro,
+    },
     hooks::{use_dispatch, use_link_confirm, use_notifications_snapshot},
     i18n::{t, tf},
     notifications::{InboxEntry, NotificationActionKind},
-    theme::colors,
+    theme::{colors, rounded, text_size},
     transfer::TransferStats,
     ui::{divider, relative_time},
     utils::{format_durations, format_size},
@@ -42,12 +45,7 @@ impl Component for NotificationPanel {
     fn render(&self) -> impl IntoElement {
         let inbox = use_notifications_snapshot().inbox;
 
-        let intro = use_animation(|conf| {
-            conf.on_creation(OnCreation::Run);
-            AnimNum::new(0., 1.).time(200).ease(Ease::Out)
-        });
-
-        let progress = intro.read().value();
+        let progress = use_popup_intro();
 
         let mut rows: Vec<Element> = Vec::new();
         // Toast-only notices are ephemeral: never surface them in the center
@@ -59,7 +57,7 @@ impl Component for NotificationPanel {
             rows.push(
                 label()
                     .text(t("oneclient.components.notifications.empty"))
-                    .font_size(13.)
+                    .font_size(text_size(13.))
                     .color(colors::fg_secondary())
                     .into_element(),
             );
@@ -78,35 +76,16 @@ impl Component for NotificationPanel {
             .scrollbar_gutter(true)
             .children(rows);
 
-        rect()
-            .vertical()
+        popup_surface(progress)
             .content(Content::Flex)
             .width(Size::px(368.))
             .height(Size::px(480.))
             .padding(Gaps::new_all(12.))
             .spacing(8.)
-            .opacity(progress)
-            .margin(Gaps::new((1.0 - progress) * -8.0, 0., 0., 0.))
-            .background(colors::page_elevated().with_a(220))
-            .backdrop_blur(12.)
-            .corner_radius(CornerRadius::new_all(12.))
-            .border(
-                Border::new()
-                    .fill(colors::component_border())
-                    .width(1.)
-                    .alignment(BorderAlignment::Inner),
-            )
-            .shadow(Shadow::from((
-                0.,
-                8.,
-                32.,
-                0.,
-                Color::from_argb(120, 0, 0, 0),
-            )))
             .child(
                 label()
                     .text(t("oneclient.components.notifications.title"))
-                    .font_size(18.)
+                    .font_size(text_size(18.))
                     .font_weight(FontWeight::MEDIUM)
                     .a11y_role(AccessibilityRole::TitleBar),
             )
@@ -125,7 +104,7 @@ struct NotifEntryRow {
 }
 
 impl KeyExt for NotifEntryRow {
-    fn write_key(&mut self) -> &mut DiffKey {
+    fn key_mut(&mut self) -> &mut DiffKey {
         &mut self.key
     }
 }
@@ -160,7 +139,7 @@ impl Component for NotifEntryRow {
             .spacing(13.)
             .cross_align(Alignment::Start)
             .padding(Gaps::new_all(8.))
-            .corner_radius(CornerRadius::new_all(8.))
+            .corner_radius(rounded(8.))
             .maybe(*hovered.read() && !has_actions, |el| {
                 el.background(colors::ghost_overlay_hover())
             })
@@ -176,7 +155,7 @@ impl Component for NotifEntryRow {
                 rect()
                     .width(Size::px(32.))
                     .height(Size::px(32.))
-                    .corner_radius(CornerRadius::new_all(6.))
+                    .corner_radius(rounded(6.))
                     .center()
                     .child(
                         Icon::new(icon_for(&entry))
@@ -229,7 +208,7 @@ fn tasks_section(entry: &InboxEntry, mut expanded: State<bool>) -> impl IntoElem
                         } else {
                             tf("oneclient.components.notifications.show_tasks", &[&count])
                         })
-                        .font_size(11.)
+                        .font_size(text_size(11.))
                         .color(colors::fg_secondary()),
                 ),
         );
@@ -246,7 +225,7 @@ fn tasks_section(entry: &InboxEntry, mut expanded: State<bool>) -> impl IntoElem
                         "oneclient.components.notifications.more",
                         &[&(count - TASK_LIMIT)],
                     ))
-                    .font_size(10.)
+                    .font_size(text_size(10.))
                     .color(colors::fg_secondary()),
             );
         }
@@ -268,7 +247,7 @@ fn task_row(task: &crate::notifications::TaskView) -> impl IntoElement {
         .child(
             label()
                 .text(task.label.clone())
-                .font_size(11.)
+                .font_size(text_size(11.))
                 .max_lines(1)
                 .width(Size::flex(1.0))
                 .color(colors::fg_primary()),
@@ -277,14 +256,14 @@ fn task_row(task: &crate::notifications::TaskView) -> impl IntoElement {
             el.child(
                 label()
                     .text(format!("{}/{}", task.done_count, task.total_count))
-                    .font_size(10.)
+                    .font_size(text_size(10.))
                     .color(colors::fg_secondary()),
             )
         })
         .child(
             label()
                 .text(format!("{percent}%"))
-                .font_size(10.)
+                .font_size(text_size(10.))
                 .color(colors::fg_secondary()),
         )
         .into_element()
@@ -328,12 +307,12 @@ fn phase_badge(phase: &str) -> impl IntoElement {
     rect()
         .center()
         .padding(Gaps::new_symmetric(1., 7.))
-        .corner_radius(CornerRadius::new_all(999.))
+        .corner_radius(rounded(999.))
         .background(color.with_a(40))
         .child(
             label()
                 .text(phase.to_string())
-                .font_size(9.)
+                .font_size(text_size(9.))
                 .font_weight(FontWeight::MEDIUM)
                 .color(color),
         )
@@ -358,7 +337,7 @@ fn row_body(
                 .child(
                     label()
                         .text(entry.title.clone())
-                        .font_size(14.)
+                        .font_size(text_size(14.))
                         .font_weight(FontWeight::MEDIUM)
                         .color(level_color(&entry.level))
                         .width(Size::flex(1.0)),
@@ -371,7 +350,7 @@ fn row_body(
                         .child(
                             label()
                                 .text(relative_time(entry.created_at))
-                                .font_size(10.)
+                                .font_size(text_size(10.))
                                 .color(colors::fg_secondary()),
                         )
                         .maybe(!entry.read, |el| {
@@ -379,7 +358,7 @@ fn row_body(
                                 rect()
                                     .width(Size::px(6.))
                                     .height(Size::px(6.))
-                                    .corner_radius(CornerRadius::new_all(3.))
+                                    .corner_radius(rounded(3.))
                                     .background(colors::brand()),
                             )
                         }),
@@ -388,7 +367,7 @@ fn row_body(
         .child(
             label()
                 .text(entry.body.clone())
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .color(colors::fg_secondary()),
         )
         .child(row_extra(entry, dispatch, confirm_link))
@@ -479,13 +458,13 @@ fn transfer_footer(stats: TransferStats) -> Element {
         .child(
             label()
                 .text(speed)
-                .font_size(10.)
+                .font_size(text_size(10.))
                 .color(colors::fg_secondary()),
         )
         .maybe_child(eta.map(|eta| {
             label()
                 .text(eta)
-                .font_size(10.)
+                .font_size(text_size(10.))
                 .color(colors::fg_secondary())
                 .into_element()
         }))
@@ -501,7 +480,14 @@ pub(crate) fn run_action(
         NotificationActionKind::OpenClusterUpdate(summaries) => {
             dispatch.open_cluster_update(summaries.clone());
         }
+        NotificationActionKind::OpenUrl(url) if url == crate::constants::RELEASES_URL => {
+            crate::platform::open_url(url);
+        }
         NotificationActionKind::OpenUrl(url) => confirm_link.set(Some(url.clone())),
+        NotificationActionKind::OpenChat(group_id) => {
+            dispatch.close_notification_center();
+            dispatch.show_chat(*group_id);
+        }
     }
 }
 

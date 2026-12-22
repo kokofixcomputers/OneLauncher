@@ -35,8 +35,13 @@ pub enum GameError {
     )]
     SharedDirectoryBusy(String),
 
-    #[error("this instance is being reset; wait for the reset to finish before launching it")]
+    #[error("this instance is being reset or copied; wait for that to finish before launching it")]
     Resetting,
+
+    #[error(
+        "the problem mod search is switching this instance's mods; launch it again once that finishes"
+    )]
+    Diagnosing,
 
     #[error(
         "this instance's last reset didn't finish; run Reset Instance again from its settings before launching it"
@@ -49,6 +54,21 @@ pub enum GameError {
     #[error("{0} is syncing from the shared folder; wait for it to finish before launching")]
     SharedDirectorySyncing(String),
 
+    #[error(
+        "the shared folder {0} is missing; pick a folder for this instance in its settings before launching"
+    )]
+    SharedFolderMissing(String),
+
+    #[error(
+        "couldn't copy {0} into this instance's mods folder; check free disk space or turn off Copy Mod Files in its settings"
+    )]
+    ModCopyFailed(String),
+
+    #[error(
+        "couldn't put {0} into this instance's mods folder; something may be locking it (antivirus, or another copy of the game). Close the game, allow the OneClient folder in your antivirus, and try again"
+    )]
+    ModLinkFailed(String),
+
     #[error("failed to spawn the game process: {0}")]
     Spawn(String),
 
@@ -59,6 +79,15 @@ pub enum GameError {
 
     #[error("start the game once on this version before changing this setting")]
     OptionsOutdated,
+
+    #[error("the game isn't running")]
+    NotRunning,
+
+    #[error("this Java installation has no jcmd; use a full JDK to take thread dumps")]
+    JcmdMissing,
+
+    #[error("thread dump failed: {0}")]
+    ThreadDump(String),
 }
 
 impl GameError {

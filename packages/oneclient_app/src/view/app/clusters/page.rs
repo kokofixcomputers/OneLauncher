@@ -17,13 +17,13 @@ use crate::hooks::{
 };
 use crate::i18n::t;
 use crate::routes::Route;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::{
     border_all_color, fixed_grid, grid_columns_for_width, last_played_label, window_logical_size,
 };
 use crate::utils::{
     ClusterGroups, GridSelection, ReleaseLine, format_duration, sort_clusters_for_home,
-    split_clusters,
+    split_clusters, version_sort_key,
 };
 use crate::view::app::clusters::CreateInstanceModal;
 use crate::view::app::{launch_button_state, launch_syncing, use_shared_dir_taken};
@@ -119,14 +119,18 @@ pub(crate) enum Sort {
     OldestFirst,
     NameAsc,
     NameDesc,
+    VersionNewest,
+    VersionOldest,
 }
 
 impl Sort {
-    const ALL: [Sort; 4] = [
+    const ALL: [Sort; 6] = [
         Sort::RecentFirst,
         Sort::OldestFirst,
         Sort::NameAsc,
         Sort::NameDesc,
+        Sort::VersionNewest,
+        Sort::VersionOldest,
     ];
 
     fn label(self) -> &'static str {
@@ -135,6 +139,8 @@ impl Sort {
             Sort::OldestFirst => t("oneclient.clusters.page.sort.oldest"),
             Sort::NameAsc => t("oneclient.clusters.page.sort.name_asc"),
             Sort::NameDesc => t("oneclient.clusters.page.sort.name_desc"),
+            Sort::VersionNewest => t("oneclient.clusters.page.sort.version_newest"),
+            Sort::VersionOldest => t("oneclient.clusters.page.sort.version_oldest"),
         }
     }
 }
@@ -179,7 +185,7 @@ impl Component for Clusters {
                         .child(
                             label()
                                 .text(t("oneclient.clusters.page.syncing"))
-                                .font_size(16.)
+                                .font_size(text_size(16.))
                                 .color(colors::fg_secondary()),
                         ),
                 )
@@ -401,7 +407,7 @@ impl Component for Clusters {
                                     .append_children(nothing_shown.then(|| {
                                         label()
                                             .text(t("oneclient.clusters.page.no_matches"))
-                                            .font_size(13.)
+                                            .font_size(text_size(13.))
                                             .color(colors::fg_secondary())
                                             .into_element()
                                     })),
@@ -430,8 +436,27 @@ pub(crate) fn shown<'a>(
         Sort::OldestFirst => list.reverse(),
         Sort::NameAsc => list.sort_by_key(|c| c.name.to_lowercase()),
         Sort::NameDesc => list.sort_by_key(|c| std::cmp::Reverse(c.name.to_lowercase())),
+        Sort::VersionNewest => {
+            list.sort_by(|a, b| compare_versions(&a.mc_version, &b.mc_version, true))
+        }
+        Sort::VersionOldest => {
+            list.sort_by(|a, b| compare_versions(&a.mc_version, &b.mc_version, false))
+        }
     }
     list
+}
+
+/// Orders Minecraft versions numerically, so `1.21.10` comes after `1.21.2`, and versions that
+/// don't parse, like snapshots, go last either way
+fn compare_versions(a: &str, b: &str, newest_first: bool) -> std::cmp::Ordering {
+    let key = |version: &str| Some(version_sort_key(version)).filter(|key| *key != (0, 0, 0));
+    match (key(a), key(b)) {
+        (Some(a), Some(b)) if newest_first => b.cmp(&a),
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
 }
 
 fn cluster_caption(cluster: &Cluster) -> String {
@@ -467,14 +492,14 @@ pub(crate) fn section_header(title: &str, caption: &str) -> Element {
         .child(
             label()
                 .text(title.to_string())
-                .font_size(14.)
+                .font_size(text_size(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .color(colors::fg_primary()),
         )
         .child(
             label()
                 .text(caption.to_string())
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .color(colors::fg_secondary()),
         )
         .into_element()
@@ -497,7 +522,7 @@ pub(crate) fn toolbar(
                 .width(Size::auto())
                 .height(Size::fill())
                 .spacing(24.)
-                .font_size(14.)
+                .font_size(text_size(14.))
                 .tabs(tabs),
         )
         .child(rect().width(Size::flex(1.0)))
@@ -558,6 +583,8 @@ fn layout_toggle(layout: State<ViewLayout>) -> Element {
 
 pub(crate) fn search_input(query: State<String>, width: Size) -> Element {
     TextInput::new(query)
+        .search()
+        .clearable()
         .width(width)
         .height(Size::px(34.))
         .placeholder(t("oneclient.clusters.page.search"))
@@ -640,7 +667,7 @@ impl Component for Sidebar {
 
         let cluster_id = self.cluster_id;
         let syncing = launch_syncing(&launcher, self.uses_bundles);
-        let shared_dir_taken = use_shared_dir_taken(cluster_id);
+        let (shared_dir_taken, launch_tooltip) = use_shared_dir_taken(cluster_id);
         let art_height = art_height_for(*sidebar_height.read());
         let top_padding = if art_height.is_some() { 4. } else { 22. };
 
@@ -650,7 +677,7 @@ impl Component for Sidebar {
             .height(Size::fill())
             .vertical()
             .content(Content::Flex)
-            .corner_radius(CornerRadius::new_all(20.))
+            .corner_radius(rounded(20.))
             .background(colors::page_elevated())
             .border(border_all_color(1., colors::component_border()))
             .overflow(Overflow::Clip)
@@ -685,14 +712,14 @@ impl Component for Sidebar {
                                     .child(
                                         label()
                                             .text(self.title.clone())
-                                            .font_size(24.)
+                                            .font_size(text_size(24.))
                                             .font_weight(FontWeight::SEMI_BOLD)
                                             .color(colors::fg_strong()),
                                     )
                                     .child(
                                         label()
                                             .text(self.subtitle.clone())
-                                            .font_size(13.)
+                                            .font_size(text_size(13.))
                                             .color(colors::fg_secondary()),
                                     ),
                             )
@@ -701,7 +728,7 @@ impl Component for Sidebar {
                             .append_children(self.description.clone().map(|text| {
                                 label()
                                     .text(text)
-                                    .font_size(12.)
+                                    .font_size(text_size(12.))
                                     .color(colors::fg_secondary())
                                     .into_element()
                             })),
@@ -712,30 +739,36 @@ impl Component for Sidebar {
                             .width(Size::fill())
                             .spacing(8.)
                             .child(
-                            rect()
-                                .horizontal()
-                                .width(Size::fill())
-                                .content(Content::Flex)
-                                .spacing(8.)
-                                .child(play_button(
-                                    cluster_id,
-                                    dispatch,
-                                    launch_button_state(&game, cluster_id, syncing, shared_dir_taken),
-                                    game.is_running(cluster_id),
-                                ))
-                                .child(
-                                    Button::new()
-                                        .secondary()
-                                        .icon()
-                                        .tooltip(t("oneclient.clusters.page.instance_settings"))
-                                        .on_press(move |_| {
-                                            *active_id.write() = Some(cluster_id);
-                                            let _ = RouterContext::get()
-                                                .push(Route::ClusterSettings { cluster_id });
-                                        })
-                                        .child(Icon::new(IconType::Settings01).size(16.)),
-                                )
-                                .maybe_child(self.folder.clone().map(open_folder_button)),
+                                rect()
+                                    .horizontal()
+                                    .width(Size::fill())
+                                    .content(Content::Flex)
+                                    .spacing(8.)
+                                    .child(play_button(
+                                        cluster_id,
+                                        dispatch,
+                                        launch_button_state(
+                                            &game,
+                                            cluster_id,
+                                            syncing,
+                                            shared_dir_taken,
+                                        ),
+                                        launch_tooltip,
+                                        game.is_running(cluster_id),
+                                    ))
+                                    .child(
+                                        Button::new()
+                                            .secondary()
+                                            .icon()
+                                            .tooltip(t("oneclient.clusters.page.instance_settings"))
+                                            .on_press(move |_| {
+                                                *active_id.write() = Some(cluster_id);
+                                                let _ = RouterContext::get()
+                                                    .push(Route::ClusterSettings { cluster_id });
+                                            })
+                                            .child(Icon::new(IconType::Settings01).size(16.)),
+                                    )
+                                    .maybe_child(self.folder.clone().map(open_folder_button)),
                             )
                             .child(
                                 rect()
@@ -800,12 +833,12 @@ fn sidebar_art(art: DynamicArt, type_label: &str, height: f32) -> Element {
                 .position(Position::new_absolute().top(14.).left(14.))
                 .layer(Layer::Relative(4))
                 .padding(Gaps::new_symmetric(5., 10.))
-                .corner_radius(CornerRadius::new_all(8.))
+                .corner_radius(rounded(8.))
                 .background(Color::from_af32rgb(0.66, 11, 16, 19))
                 .child(
                     label()
                         .text(type_label.to_string())
-                        .font_size(11.)
+                        .font_size(text_size(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .color(colors::on_media()),
                 ),
@@ -827,13 +860,13 @@ fn meta_list(meta: &[(&'static str, String)]) -> Element {
                 .child(
                     label()
                         .text(key.to_string())
-                        .font_size(13.)
+                        .font_size(text_size(13.))
                         .color(colors::fg_secondary()),
                 )
                 .child(
                     label()
                         .text(value.clone())
-                        .font_size(13.)
+                        .font_size(text_size(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .color(colors::fg_primary()),
                 )
@@ -856,6 +889,7 @@ fn play_button(
     cluster_id: i64,
     dispatch: crate::Actions,
     state: (&'static str, bool),
+    tooltip: Option<String>,
     running: bool,
 ) -> impl IntoElement {
     if running {
@@ -870,6 +904,7 @@ fn play_button(
         .primary()
         .width(Size::flex(1.))
         .enabled(enabled)
+        .map(tooltip.filter(|_| !enabled), Button::tooltip)
         .on_press(move |_| {
             if enabled {
                 dispatch.launch_cluster(cluster_id);
@@ -893,14 +928,14 @@ fn page_header(mut show_create: State<bool>) -> impl IntoElement {
                 .child(
                     label()
                         .text(t("oneclient.clusters.page.title"))
-                        .font_size(32.)
+                        .font_size(text_size(32.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .color(colors::fg_strong()),
                 )
                 .child(
                     label()
                         .text(t("oneclient.clusters.page.description"))
-                        .font_size(13.)
+                        .font_size(text_size(13.))
                         .color(colors::fg_secondary()),
                 ),
         )
@@ -920,20 +955,49 @@ fn sidebar_error(width: f32) -> Element {
         .vertical()
         .padding(16.)
         .spacing(8.)
-        .corner_radius(CornerRadius::new_all(20.))
+        .corner_radius(rounded(20.))
         .border(border_all_color(1., colors::component_border()))
         .background(colors::component_bg())
         .child(
             label()
                 .text(t("oneclient.clusters.page.error.title"))
-                .font_size(14.)
+                .font_size(text_size(14.))
                 .color(colors::fg_secondary()),
         )
         .child(
             label()
                 .text(t("oneclient.clusters.page.error.hint"))
-                .font_size(14.)
+                .font_size(text_size(14.))
                 .color(colors::fg_secondary()),
         )
         .into_element()
+}
+
+#[cfg(test)]
+mod version_sort_tests {
+    use super::compare_versions;
+
+    fn sorted(newest_first: bool) -> Vec<&'static str> {
+        let mut list = vec![
+            "1.21.10", "26.1.2", "1.8.9", "25w14a", "1.21.2", "26.3", "1.21",
+        ];
+        list.sort_by(|a, b| compare_versions(a, b, newest_first));
+        list
+    }
+
+    #[test]
+    fn versions_sort_by_number_not_by_text() {
+        assert_eq!(
+            sorted(true),
+            [
+                "26.3", "26.1.2", "1.21.10", "1.21.2", "1.21", "1.8.9", "25w14a"
+            ]
+        );
+        assert_eq!(
+            sorted(false),
+            [
+                "1.8.9", "1.21", "1.21.2", "1.21.10", "26.1.2", "26.3", "25w14a"
+            ]
+        );
+    }
 }

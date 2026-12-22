@@ -18,7 +18,7 @@ use crate::hooks::{
 };
 use crate::i18n::{t, tf};
 use crate::notifications::PackageUpdateGroup;
-use crate::theme::colors;
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::border_all_color;
 
 const DIALOG_W: f32 = 520.;
@@ -77,6 +77,14 @@ impl Component for PackageUpdatePopup {
 
         let groups = snapshot.package_updates.clone();
 
+        let prompt_clusters: Vec<ClusterId> =
+            groups.iter().flatten().map(|group| group.cluster_id).collect();
+        let mut shown_clusters = use_state(Vec::<ClusterId>::new);
+        if *shown_clusters.peek() != prompt_clusters {
+            shown_clusters.set(prompt_clusters.clone());
+            dont_show_again.set_if_modified(false);
+        }
+
         // Hooks run unconditionally so this must precede the early return below
         let mut meta = MetaMap::new();
         for provider in ProviderId::REMOTE_PROVIDERS.iter().copied() {
@@ -107,15 +115,17 @@ impl Component for PackageUpdatePopup {
         };
 
         let Some(groups) = groups.filter(|groups| !groups.is_empty()) else {
-            // The popup stays mounted, so the tick must not survive into the next prompt
-            dont_show_again.set_if_modified(false);
             return rect().into_element();
         };
 
         let close = dispatch.clone();
+        let close_clusters = prompt_clusters;
 
         OverlayPopup::new()
-            .on_close(move |_| close.close_package_updates())
+            .on_close(move |_| {
+                silence_if_ticked(dont_show_again, &close_clusters, &close);
+                close.close_package_updates();
+            })
             .child(
                 rect()
                     .width(Size::window_percent(100.))
@@ -171,7 +181,7 @@ fn dialog(
         .height(Size::px(DIALOG_H))
         .max_width(Size::window_percent(95.))
         .overflow(Overflow::Clip)
-        .corner_radius(CornerRadius::new_all(16.))
+        .corner_radius(rounded(16.))
         .background(colors::card())
         .border(border_all_color(1., colors::component_border()))
         .shadow(Shadow::from((
@@ -201,9 +211,9 @@ fn content(
 ) -> impl IntoElement {
     let dismiss = dispatch.clone();
     let proceed_dispatch = dispatch.clone();
-    let dsa_dispatch = dispatch.clone();
     let total: usize = groups.iter().map(|group| group.packages.len()).sum();
     let clusters: Vec<ClusterId> = groups.iter().map(|group| group.cluster_id).collect();
+    let dismiss_clusters = clusters.clone();
 
     let subtitle = match groups {
         [only] if total == 1 => tf(
@@ -244,14 +254,14 @@ fn content(
                 .child(
                     label()
                         .text(t("oneclient.components.package_update_popup.title"))
-                        .font_size(17.)
+                        .font_size(text_size(17.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .color(colors::fg_primary()),
                 )
                 .child(
                     label()
                         .text(subtitle)
-                        .font_size(12.5)
+                        .font_size(text_size(12.5))
                         .max_lines(3)
                         .color(colors::fg_secondary()),
                 ),
@@ -285,28 +295,21 @@ fn content(
                         .child(
                             Button::new()
                                 .ghost()
-                                .on_press(move |_| dismiss.close_package_updates())
+                                .on_press(move |_| {
+                                    silence_if_ticked(dont_show_again, &dismiss_clusters, &dismiss);
+                                    dismiss.close_package_updates();
+                                })
                                 .text(t("oneclient.common.cancel")),
                         )
                         .child(
                             Button::new()
                                 .primary()
                                 .on_press(move |_| {
-                                    if *dont_show_again.peek() {
-                                        // A cluster override outranks the global one, so the prompt
-                                        // is only silenced by writing the cluster that raised it
-                                        for cluster_id in &clusters {
-                                            dsa_dispatch.update_cluster_profile(
-                                                *cluster_id,
-                                                ProfileUpdate {
-                                                    browser_update_mode: Patch::Set(
-                                                        PackageUpdateMode::Skip,
-                                                    ),
-                                                    ..Default::default()
-                                                },
-                                            );
-                                        }
-                                    }
+                                    silence_if_ticked(
+                                        dont_show_again,
+                                        &clusters,
+                                        &proceed_dispatch,
+                                    );
 
                                     let answers = choices.read();
                                     let mut chosen = Vec::new();
@@ -332,6 +335,27 @@ fn content(
                         ),
                 ),
         )
+}
+
+/// A cluster override outranks the global one, so the prompt is only silenced by
+/// writing the cluster that raised it
+fn silence_if_ticked(
+    dont_show_again: State<bool>,
+    clusters: &[ClusterId],
+    dispatch: &crate::Actions,
+) {
+    if !*dont_show_again.peek() {
+        return;
+    }
+    for cluster_id in clusters {
+        dispatch.update_cluster_profile(
+            *cluster_id,
+            ProfileUpdate {
+                browser_update_mode: Patch::Set(PackageUpdateMode::Skip),
+                ..Default::default()
+            },
+        );
+    }
 }
 
 fn update_list(
@@ -383,12 +407,12 @@ fn cluster_header(name: &str, first: bool) -> impl IntoElement {
         .cross_align(Alignment::Center)
         .padding(Gaps::new_symmetric(6., 8.))
         .margin(Gaps::new(if first { 0. } else { 8. }, 0., 3., 0.))
-        .corner_radius(CornerRadius::new_all(8.))
+        .corner_radius(rounded(8.))
         .background(colors::component_bg())
         .child(
             label()
                 .text(name.to_string())
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .max_lines(1)
                 .width(Size::fill())
@@ -438,7 +462,7 @@ impl PartialEq for UpdateRow {
 }
 
 impl KeyExt for UpdateRow {
-    fn write_key(&mut self) -> &mut DiffKey {
+    fn key_mut(&mut self) -> &mut DiffKey {
         &mut self.key
     }
 }
@@ -478,7 +502,7 @@ impl Component for UpdateRow {
             .cross_align(Alignment::Center)
             .spacing(10.)
             .padding(Gaps::new_symmetric(8., 10.))
-            .corner_radius(CornerRadius::new_all(8.))
+            .corner_radius(rounded(8.))
             .background(colors::component_bg())
             .content(Content::Flex)
             .child(
@@ -494,9 +518,10 @@ impl Component for UpdateRow {
                     .child(
                         label()
                             .text(self.name.clone())
-                            .font_size(12.5)
+                            .font_size(text_size(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
                             .width(Size::fill())
                             .color(colors::fg_primary()),
                     )
@@ -596,7 +621,7 @@ impl Component for VersionsLabel {
 fn versions_text(text: String) -> impl IntoElement {
     label()
         .text(text)
-        .font_size(11.)
+        .font_size(text_size(11.))
         .max_lines(1)
         .color(colors::fg_secondary())
 }

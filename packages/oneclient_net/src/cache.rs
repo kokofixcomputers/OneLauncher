@@ -22,6 +22,7 @@ pub struct Fetched {
     pub changed: bool,
     /// Present only for a fresh body under [`EtagPolicy::Defer`]
     pub etag: Option<String>,
+    pub stale: bool,
 }
 
 impl Fetched {
@@ -82,12 +83,13 @@ pub async fn fetch_cached(
         request.headers_mut().insert(header::IF_NONE_MATCH, value);
     }
 
-    let cached = || async {
+    let cached = |stale| async move {
         match polyio::read(cache_path).await {
             Ok(bytes) => Ok(Some(Fetched {
                 bytes,
                 changed: false,
                 etag: None,
+                stale,
             })),
             Err(err) => {
                 tracing::debug!("no usable cache at {}: {err}", cache_path.display());
@@ -96,19 +98,18 @@ pub async fn fetch_cached(
         }
     };
 
-    match client.send(request).await {
-        Ok(res) if res.status() == StatusCode::NOT_MODIFIED => {
+    match client.send_and_read(request.into()).await {
+        Ok((status, _, _, _)) if status == StatusCode::NOT_MODIFIED => {
             tracing::debug!("cache hit (304)");
-            cached().await
+            cached(false).await
         }
-        Ok(res) if res.status().is_success() => {
-            let server_etag = res
-                .headers()
+        Ok((status, headers, _, bytes)) if status.is_success() => {
+            let server_etag = headers
                 .get(header::ETAG)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
 
-            let bytes = res.bytes().await?.to_vec();
+            let bytes = bytes.to_vec();
             polyio::write_atomic(cache_path, &bytes).await?;
 
             let etag = match (&server_etag, policy) {
@@ -124,15 +125,16 @@ pub async fn fetch_cached(
                 bytes,
                 changed: true,
                 etag,
+                stale: false,
             }))
         }
-        Ok(res) => {
-            tracing::warn!(status = %res.status(), "unexpected response; using cache if present");
-            cached().await
+        Ok((status, _, _, _)) => {
+            tracing::warn!(%status, "unexpected response; using cache if present");
+            cached(true).await
         }
         Err(err) => {
             tracing::debug!("fetch failed, using cache if present: {err}");
-            cached().await
+            cached(true).await
         }
     }
 }

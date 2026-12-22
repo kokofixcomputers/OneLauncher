@@ -9,14 +9,16 @@ use oneclient_core::storage::format_bytes;
 use super::{resettable, section_header, settings_page, settings_row};
 use crate::Route;
 use crate::components::{
-    Button, Dropdown, Icon, IconType, OverlayPopup, open_folder_button, toggle,
+    Button, Dropdown, Icon, IconType, OverlayPopup, onedrive_warning, open_folder_button, toggle,
 };
 use crate::hooks::{
     Actions, DiscardLeftoversKeys, mutation_error, mutation_is_running, try_leftovers,
-    use_discard_leftovers, use_dispatch, use_launcher, use_leftovers, use_settings_snapshot,
+    use_cloud_sync, use_discard_leftovers, use_dispatch, use_launcher, use_leftovers,
+    use_settings_snapshot,
 };
 use crate::i18n::{t, tf};
-use crate::theme::colors;
+use crate::layout::{SearchItem, replace_route};
+use crate::theme::{colors, rounded, text_size};
 use crate::ui::{border_all_color, note, path_block};
 
 #[derive(PartialEq)]
@@ -68,6 +70,26 @@ impl Component for SettingsLauncher {
             move || v
         });
 
+        let synced_any = !use_cloud_sync().statuses.is_empty();
+        let cloud_sync = use_state({
+            let v = settings.cloud_sync.unwrap_or(synced_any);
+            move || v
+        });
+
+        let mut cloud_first = use_state(|| true);
+        let cloud_dispatch = dispatch.clone();
+        use_side_effect(move || {
+            let on = *cloud_sync.read();
+            if *cloud_first.peek() {
+                cloud_first.set(false);
+                return;
+            }
+            cloud_dispatch.edit_settings(|next| next.cloud_sync = Some(on));
+            if on {
+                cloud_dispatch.sync_everything_now();
+            }
+        });
+
         let mut first = use_state(|| true);
         use_side_effect(move || {
             let discord = *discord_rpc.read();
@@ -117,6 +139,16 @@ impl Component for SettingsLauncher {
                 t("oneclient.settings.launcher.discord_rpc.title"),
                 t("oneclient.settings.launcher.discord_rpc.description"),
                 resettable(toggle(discord_rpc), discord_rpc, defaults.discord_enabled),
+            ))
+            .child(settings_row(
+                IconType::DownloadCloud02,
+                t("oneclient.settings.launcher.cloud_sync.title"),
+                t("oneclient.settings.launcher.cloud_sync.description"),
+                resettable(
+                    toggle(cloud_sync),
+                    cloud_sync,
+                    defaults.cloud_sync.unwrap_or(false),
+                ),
             ))
             .child(settings_row(
                 IconType::AlertTriangle,
@@ -179,10 +211,10 @@ impl Component for SettingsLauncher {
             ))
             .child(settings_row(
                 IconType::Moon01,
-                t("oneclient.settings.launcher.run_in_background.title"),
-                t("oneclient.settings.launcher.run_in_background.description"),
+                t("oneclient.settings.launcher.close_behaviour.title"),
+                t("oneclient.settings.launcher.close_behaviour.description"),
                 resettable(
-                    toggle(run_in_background),
+                    close_behaviour_field(run_in_background),
                     run_in_background,
                     defaults.run_in_background,
                 ),
@@ -237,6 +269,18 @@ fn launch_behaviour_field(mut selected: State<LaunchBehaviour>) -> impl IntoElem
         })
 }
 
+/// Backed by `run_in_background` so existing settings files carry over unchanged
+fn close_behaviour_field(mut background: State<bool>) -> impl IntoElement {
+    let exit = t("oneclient.settings.launcher.close_behaviour.exit");
+    let to_background = t("oneclient.settings.launcher.close_behaviour.background");
+    let current = if *background.read() { to_background } else { exit };
+
+    Dropdown::new(current, vec![exit.to_string(), to_background.to_string()])
+        .width(Size::px(220.))
+        .height(Size::px(34.))
+        .on_select(move |idx: usize| background.set(idx == 1))
+}
+
 #[derive(PartialEq)]
 struct DataFolder;
 
@@ -248,6 +292,7 @@ impl Component for DataFolder {
         let actions = use_dispatch();
 
         let pending = use_state(|| None::<RelocationPlan>);
+        let onedrive = use_state(|| None::<RelocationPlan>);
         let error = use_state(|| None::<String>);
         let checking = use_state(|| false);
 
@@ -257,7 +302,7 @@ impl Component for DataFolder {
             .secondary()
             .small()
             .disabled(checking_now)
-            .on_press(move |_| browse(pending, error, checking))
+            .on_press(move |_| browse(pending, onedrive, error, checking))
             .text(if checking_now {
                 t("oneclient.settings.launcher.data_folder.checking")
             } else {
@@ -272,7 +317,7 @@ impl Component for DataFolder {
                     .secondary()
                     .small()
                     .disabled(checking_now)
-                    .on_press(move |_| plan(pending, error, checking, Source::Default))
+                    .on_press(move |_| plan(pending, onedrive, error, checking, Source::Default))
                     .text(t("oneclient.common.reset")),
             );
         }
@@ -329,6 +374,22 @@ impl Component for DataFolder {
             section = section.child(confirm_move(planned, pending, actions));
         }
 
+        if let Some(flagged) = onedrive.read().clone() {
+            let mut dismiss = onedrive;
+            let mut back = onedrive;
+            let mut proceed = onedrive;
+            let mut confirm = pending;
+            section = section.child(onedrive_warning(
+                &flagged.to,
+                move |()| dismiss.set(None),
+                move |()| {
+                    back.set(None);
+                    browse(pending, onedrive, error, checking);
+                },
+                move |()| confirm.set(proceed.write().take()),
+            ));
+        }
+
         section.into_element()
     }
 }
@@ -341,14 +402,16 @@ enum Source {
 
 fn browse(
     pending: State<Option<RelocationPlan>>,
+    onedrive: State<Option<RelocationPlan>>,
     error: State<Option<String>>,
     checking: State<bool>,
 ) {
-    plan(pending, error, checking, Source::Picked);
+    plan(pending, onedrive, error, checking, Source::Picked);
 }
 
 fn plan(
     mut pending: State<Option<RelocationPlan>>,
+    mut onedrive: State<Option<RelocationPlan>>,
     mut error: State<Option<String>>,
     mut checking: State<bool>,
     source: Source,
@@ -380,6 +443,7 @@ fn plan(
         error.set(None);
 
         match crate::launcher::off_ui(async move { plan_move(picked.as_deref()).await }).await {
+            Ok(planned) if data_dir::in_onedrive(&planned.to) => onedrive.set(Some(planned)),
             Ok(planned) => pending.set(Some(planned)),
             Err(message) => error.set(Some(message)),
         }
@@ -428,7 +492,7 @@ fn confirm_move(
         .max_width(Size::window_percent(90.))
         .spacing(14.)
         .padding(Gaps::new_all(20.))
-        .corner_radius(CornerRadius::new_all(14.))
+        .corner_radius(rounded(14.))
         .background(colors::page_elevated())
         .border(border_all_color(1., colors::component_border()))
         .child(
@@ -440,7 +504,7 @@ fn confirm_move(
                 .child(
                     label()
                         .text(t("oneclient.settings.launcher.move.title"))
-                        .font_size(16.)
+                        .font_size(text_size(16.))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .color(colors::fg_primary()),
                 ),
@@ -465,7 +529,7 @@ fn confirm_move(
                         &[&format_bytes(planned.bytes)],
                     ),
                 })
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .color(colors::fg_secondary()),
         );
 
@@ -477,7 +541,7 @@ fn confirm_move(
         .child(
             label()
                 .text(t("oneclient.settings.launcher.move.explanation"))
-                .font_size(12.)
+                .font_size(text_size(12.))
                 .max_lines(4)
                 .color(colors::fg_secondary()),
         )
@@ -499,7 +563,7 @@ fn confirm_move(
                         .on_press(move |_| {
                             actions.relocate(start.clone());
                             pending.set(None);
-                            let _ = RouterContext::get().replace(Route::Relocating {});
+                            replace_route(Route::Relocating {});
                         })
                         .text(t("oneclient.settings.launcher.move.confirm")),
                 ),
@@ -515,4 +579,125 @@ fn confirm_move(
                 .child(card),
         )
         .into_element()
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.discord_rpc",
+        icon: IconType::Link03,
+        title: "oneclient.settings.launcher.discord_rpc.title",
+        description: "oneclient.settings.launcher.discord_rpc.description",
+        keywords: &["discord", "rpc", "rich presence"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.cloud_sync",
+        icon: IconType::DownloadCloud02,
+        title: "oneclient.settings.launcher.cloud_sync.title",
+        description: "oneclient.settings.launcher.cloud_sync.description",
+        keywords: &["cloud", "sync", "backup", "devices", "computers"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.folder",
+        icon: IconType::Folder,
+        title: "oneclient.settings.launcher.data_folder.title",
+        description: "oneclient.layout.search.launcher.folder.description",
+        keywords: &[
+            "data dir",
+            "directory",
+            "folder",
+            "open",
+            "move",
+            "change",
+            "relocate",
+            "location",
+            "drive",
+            "disk",
+        ],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.crash_reporting",
+        icon: IconType::AlertTriangle,
+        title: "oneclient.settings.launcher.crash_reporting.title",
+        description: "oneclient.settings.launcher.crash_reporting.description",
+        keywords: &["crash", "report", "sentry", "telemetry", "errors"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.start_maximized",
+        icon: IconType::Maximize01,
+        title: "oneclient.settings.launcher.start_maximized.title",
+        description: "oneclient.settings.launcher.start_maximized.description",
+        keywords: &["maximized", "window", "fullscreen", "startup"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.terms",
+        icon: IconType::File02,
+        title: "oneclient.settings.launcher.terms.title",
+        description: "oneclient.layout.search.launcher.terms.description",
+        keywords: &["terms", "privacy", "tos", "policy", "consent"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.launch_behaviour",
+        icon: IconType::Eye,
+        title: "oneclient.settings.launcher.launch_behaviour.title",
+        description: "oneclient.settings.launcher.launch_behaviour.description",
+        keywords: &["while playing", "hide", "close", "minimize", "launch behaviour", "launch behavior"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.open_game_log",
+        icon: IconType::Terminal,
+        title: "oneclient.settings.launcher.open_game_log.title",
+        description: "oneclient.settings.launcher.open_game_log.description",
+        keywords: &["log", "console", "output", "game log"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.close_behaviour",
+        icon: IconType::Moon01,
+        title: "oneclient.settings.launcher.close_behaviour.title",
+        description: "oneclient.settings.launcher.close_behaviour.description",
+        keywords: &["background", "tray", "close", "exit", "quit", "minimize"],
+        route: Route::SettingsLauncher {},
+    }
+}
+
+inventory::submit! {
+    SearchItem {
+        id: "launcher.tray_icon",
+        icon: IconType::LayoutTop,
+        title: "oneclient.settings.launcher.tray_icon.title",
+        description: "oneclient.settings.launcher.tray_icon.description",
+        keywords: &["tray", "system tray", "menu bar", "icon"],
+        route: Route::SettingsLauncher {},
+    }
 }

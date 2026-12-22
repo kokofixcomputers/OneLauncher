@@ -1,18 +1,35 @@
-use freya::prelude::spawn_forever;
+use freya::prelude::spawn_global;
 use oneclient_db::models::ClusterId;
 
 use super::actions::Actions;
 use crate::components::IconType;
 use crate::i18n::{t, tf};
 use crate::launcher;
-use crate::shortcut::{self, ShortcutRequest};
 use crate::state::{AppChannel, LaunchBlock};
+use oneclient_protocol::shortcut::{self, ShortcutRequest};
 
 impl Actions {
     pub fn request_launch_by_folder(&self, folder: String) {
         self.station()
             .write_channel(AppChannel::PendingLaunch)
             .pending_launch = Some(folder);
+    }
+
+    pub fn request_share_import(&self, code: String) {
+        self.station()
+            .write_channel(AppChannel::PendingLaunch)
+            .pending_share = Some(code);
+    }
+
+    pub fn take_pending_share(&self) -> Option<String> {
+        let waiting = self.station().peek().pending_share.is_some();
+        if !waiting {
+            return None;
+        }
+        self.station()
+            .write_channel(AppChannel::PendingLaunch)
+            .pending_share
+            .take()
     }
 
     pub fn take_pending_launch(&self) -> Option<String> {
@@ -50,7 +67,7 @@ impl Actions {
 
     pub fn create_cluster_shortcut(&self, cluster_id: ClusterId) {
         let actions = self.clone();
-        spawn_forever(async move {
+        spawn_global(async move {
             let Ok(state) = launcher::state() else { return };
 
             let cluster = match state.clusters.get(cluster_id).await {
